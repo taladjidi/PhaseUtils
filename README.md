@@ -93,9 +93,8 @@ Once we have detected vortices, one interesting observable to compute is how the
 (see [this paper](https://journals.aps.org/prl/abstract/10.1103/PhysRevLett.112.145301) for more details).
 
 In order to solve this without expensive distance matrix calculations (which we did before), we represent the vortex coordinates in a Kd-Tree using the `spatial` module of `scipy`. Since we only care about nearest neighbors, this is orders of magnitude more efficient. \
-We then filter mutual nearest neighbors using the creatively named function `mutual_nearest_neighbors`. From this, we generate the array of dipoles and same sign pairs using the `build_pairs` function. This constitutes the application of the first rule.\
-Then, we switch to another representation for the vortices to facilitate clustering : we represent the vortices as an undirected graph. This is done through the `networkx` library. We instantiate the graph with the same sign pairs as nodes, with edges between each pair. We then add the remaining vortices as nodes.\
-Then, using the `clustering` routine we apply the second rule by checking if each nearest neighbor of the vortices in the queue belong to a dipole or not. If not, we can link each member of the queue to its closest neighbor. After having applied this function, we thus have a graph that completely represents the vortices that are not a dipole pair.\
+We then apply the first rule with `_dipoles`: `_mutual_opposite_pairs` finds the opposite-sign mutual nearest neighbors, which leave as dipoles, and this is repeated until no dipole is left.\
+Then, `_same_sign_edges` applies the second rule to the remaining vortices: two same-sign vortices are linked when they are closer to each other than either is to an opposite-sign vortex. We represent the vortices as an undirected graph through the `networkx` library, with the remaining vortices as nodes and these links as edges.\
 Finally, we only need to extract the connected components of this graph to retrieve the various clusters of vortices, which is a built-in feature of `networkx`'s `Graph` object. 
 
 ### Examples and tests

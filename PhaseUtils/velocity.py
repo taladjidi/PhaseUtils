@@ -789,180 +789,106 @@ def vortex_detection(phase: np.ndarray, plot: bool = False, r: int = 1) -> np.nd
     return vortices
 
 
-@numba.njit(
-    numba.bool_[:](numba.int64[:]), cache=True, fastmath=True, boundscheck=False
-)
-def mutual_nearest_neighbors(nn) -> np.ndarray:
-    """Returns a list of pairs of mutual nearest neighbors and
-    the product of their charges
+def _mutual_opposite_pairs(positions: np.ndarray, charges: np.ndarray) -> np.ndarray:
+    """Find the opposite-sign vortices that are mutual nearest neighbors.
 
     Args:
-        nn (np.ndarray): array of nearest neighbors
+        positions (np.ndarray): Vortex positions, shape (n, 2).
+        charges (np.ndarray): Vortex charges, shape (n,).
 
     Returns:
-        np.ndarray: A list of booleans telling if vortex i is a mutual NN pair without
-        double counting.
+        np.ndarray: Index pairs (i, j) with i < j, shape (m, 2).
     """
-    mutu = np.zeros(nn.shape[0], dtype=np.bool_)
-    for k in range(nn.shape[0]):
-        next_closest = nn[k]
-        if nn[next_closest] == k and not mutu[next_closest]:
-            mutu[k] = True
-    return mutu
+    if len(positions) < 2:
+        return np.empty((0, 2), dtype=np.int64)
+    nearest = spatial.cKDTree(positions).query(positions, k=2)[1][:, 1]
+    index = np.arange(len(positions))
+    keep = (
+        (nearest[nearest] == index)
+        & (index < nearest)
+        & (charges != charges[nearest])
+    )
+    return np.stack([index[keep], nearest[keep]], axis=1).astype(np.int64)
 
 
-def build_pairs(
-    vortices: np.ndarray, nn: np.ndarray, mutu: np.ndarray, queue: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Builds the dipoles and the pairs of same sign
+def _dipoles(positions: np.ndarray, charges: np.ndarray) -> tuple:
+    """Apply rule 1 of Reeves et al. until no dipole is left.
 
     Args:
-        vortices (np.ndarray): Vortices
-        ranking (np.ndarray): Ranking matrix
-        queue (np.ndarray): Vortices still under consideration
-        mutu (np.ndarray): Mutual nearest neighbors
-    Returns:
-        dipoles, pairs, queue : np.ndarray dipoles, clusters and updated queue
-    """
-    closest = nn[mutu]
-    ll = vortices[:, 2] * vortices[nn, 2]
-    dipoles_ = mutu[ll[mutu] == -1]
-    dipoles = np.empty((len(dipoles_), 2), dtype=np.int64)
-    dipoles[:, 0] = dipoles_
-    dipoles[:, 1] = closest[ll[mutu] == -1]
-    # remove them from queue
-    queue[dipoles[:, 0]] = -1
-    queue[dipoles[:, 1]] = -1
-    # check pairs
-    pairs_ = mutu[ll[mutu] == 1]
-    pairs = np.empty((len(pairs_), 2), dtype=np.int64)
-    pairs[:, 0] = pairs_
-    pairs[:, 1] = closest[ll[mutu] == 1]
-    queue[pairs[:, 0]] = -1
-    queue[pairs[:, 1]] = -1
-    # update queue
-    queue = queue[queue >= 0]
-    return dipoles, pairs, queue
-
-
-@numba.njit(
-    numba.types.UniTuple(numba.int64[:], 2)(
-        numba.int64[:, :], numba.float64[:], numba.float64[:, :]
-    ),
-    cache=True,
-    parallel=True,
-    boundscheck=False,
-)
-def edges_to_connect(
-    neighbors: np.ndarray, dists_opp: np.ndarray, dists: np.ndarray
-) -> tuple:
-    """Generates arrays of edges to add applying rule 2 based on distance to closest opposite
-    and vortex to same sign neighbor distance
-
-    Args:
-        vort (np.ndarray): Vortices list in which you try to establish connections
-        neighbors (np.ndarray): k_th neighbor matrix N_ij is the jth neighbor of ith vortex
-        dists_opp (np.ndarray): Distance to closest opposite
-        dists (np.ndarray): Distance matrix
+        positions (np.ndarray): Vortex positions, shape (n, 2).
+        charges (np.ndarray): Vortex charges, shape (n,).
 
     Returns:
-        tuple: (q, n) where q are the vortices to connect to n
+        tuple: dipoles (index pairs, shape (n_dipoles, 2)) and the indices of
+          the vortices that are not in a dipole.
     """
-    # TODO work on the queue that starts on one edge of all same sign pairs + single vortices (more efficient)
-    edges_to_add = np.zeros(dists.shape, dtype=np.bool_)
-    for i in numba.prange(dists.shape[0]):
-        for j in range(1, dists.shape[1]):
-            if min(dists_opp[i], dists_opp[neighbors[i, j]]) > dists[i, j]:
-                edges_to_add[i, j] = True
-    q_to_add, nei_to_add = np.where(edges_to_add)
-    return q_to_add, nei_to_add
+    alive = np.arange(len(positions))
+    found = []
+    while True:
+        pairs = _mutual_opposite_pairs(positions[alive], charges[alive])
+        if len(pairs) == 0:
+            return np.array(found, dtype=np.int64).reshape(-1, 2), alive
+        found.extend(alive[pairs].tolist())
+        alive = np.delete(alive, pairs.ravel())
 
 
-def grow_clusters(
-    vortices: np.ndarray,
-    plus: np.ndarray,
-    minus: np.ndarray,
-    tree_plus: spatial.KDTree,
-    tree_minus: spatial.KDTree,
-    cluster_graph: nx.Graph,
-) -> None:
-    """Grows the clusters in the graph by applying rule 2 on the remaining vortices (i.e without dipoles)
+def _same_sign_edges(
+    positions: np.ndarray, charges: np.ndarray, alive: np.ndarray
+) -> np.ndarray:
+    """Apply rule 2 of Reeves et al. to the vortices that are not in a dipole.
+
+    Two same-sign vortices are linked when they are closer to each other than
+    either is to an opposite-sign vortex.
 
     Args:
-        vortices (np.ndarray): Array of vortices (x, y, charge)
-        plus (np.ndarray): Array of positive charge vortices. Each element is the corresponding index in the vortices array.
-        minus (np.ndarray): Same for negative charge vortices
-        tree_plus (spatial.KDTree): KDTree representing the plus vortices
-        tree_minus (spatial.KDTree): Same for minus vortices
-        cluster_graph (nx.Graph): The graph representing all vortices
+        positions (np.ndarray): Vortex positions, shape (n, 2).
+        charges (np.ndarray): Vortex charges, shape (n,).
+        alive (np.ndarray): Indices of the vortices still under consideration.
+
+    Returns:
+        np.ndarray: Index pairs (i, j) with i < j into the full vortex array,
+          shape (m, 2).
     """
-    # find kth same sign neighbors
-    dists_plus, neighbors_plus = tree_plus.query(
-        vortices[plus, 0:2], k=len(plus) // 2, workers=-1
-    )
-    dists_minus, neighbors_minus = tree_minus.query(
-        vortices[minus, 0:2], k=len(minus) // 2, workers=-1
-    )
-    # find closest opposite neighbors
-    dists_plus_opp, plus_opp = tree_minus.query(vortices[plus, 0:2], k=1, workers=-1)
-    dists_minus_opp, minus_opp = tree_plus.query(vortices[minus, 0:2], k=1, workers=-1)
-    # dist to closest opposite both greater than dist between q and neighbor
-    plus_to_add_q, plus_to_add_nei = edges_to_connect(
-        neighbors_plus, dists_plus_opp, dists_plus
-    )
-    minus_to_add_q, minus_to_add_nei = edges_to_connect(
-        neighbors_minus, dists_minus_opp, dists_minus
-    )
-    cluster_graph.add_edges_from(
-        zip(plus[plus_to_add_q], plus[neighbors_plus[plus_to_add_q, plus_to_add_nei]])
-    )
-    cluster_graph.add_edges_from(
-        zip(
-            minus[minus_to_add_q],
-            minus[neighbors_minus[minus_to_add_q, minus_to_add_nei]],
-        )
-    )
+    p, q = positions[alive], charges[alive]
+    opposite = np.full(len(alive), np.inf)
+    for sign in (1, -1):
+        if (q == -sign).any() and (q == sign).any():
+            opposite[q == sign] = spatial.cKDTree(p[q == -sign]).query(p[q == sign])[0]
+    edges = [np.empty((0, 2), dtype=np.int64)]
+    for sign in (1, -1):
+        own = np.flatnonzero(q == sign)
+        if len(own) > 1:
+            # shortcut: dense pair distances, O(n^2) memory; use query_ball_point above ~10^4 vortices
+            dist = np.hypot(*(p[own, None] - p[None, own]).transpose(2, 0, 1))
+            limit = np.minimum(opposite[own, None], opposite[None, own])
+            i, j = np.nonzero(np.triu(dist < limit, k=1))
+            edges.append(np.stack([alive[own[i]], alive[own[j]]], axis=1))
+    return np.concatenate(edges).astype(np.int64)
 
 
 def cluster_vortices(vortices: np.ndarray) -> list:
-    """Clusters the vortices into dipomerging_clusters
+    """Cluster the vortices into dipoles and same-sign clusters.
+
+    Follows the two rules of Reeves et al., arXiv:1209.5824. (1) Opposite-sign
+    vortices that are mutual nearest neighbors form a dipole and leave the
+    algorithm; (2) same-sign vortices closer to each other than either is to
+    an opposite-sign vortex are in the same cluster. Rule 1 is applied first,
+    until no dipole is left, then rule 2.
+
+    Args:
         vortices (np.ndarray): Array of vortices [[x, y, l], ...]
 
     Returns:
-        list: dipoles, clusters. Clusters are a Networkx connected_components object (i.e a list of sets).
-        It needs to be converted to list of lists for plotting.
+        list: dipoles (index pairs, shape (n_dipoles, 2)), clusters (one index
+          array per connected component, clusters of one vortex included) and
+          the graph of the vortices that are not in a dipole.
     """
-    queue = np.arange(0, vortices.shape[0], 1, dtype=np.int64)
-    # store vortices in tree
-    tree = spatial.KDTree(vortices[:, 0:2])
-    # find nearest neighbors
-    nn = tree.query(vortices[:, 0:2], k=2, workers=-1)[1]
-    # nn[i] is vortex i nearest neighbor
-    nn = nn[:, 1]
-    mutu = mutual_nearest_neighbors(nn)
-    mutu = queue[mutu]
-    # RULE 1
-    dipoles, pairs, queue = build_pairs(vortices, nn, mutu, queue)
-    assert (
-        2 * len(dipoles) + 2 * pairs.shape[0] + len(queue) == vortices.shape[0]
-    ), "PROBLEM count"
-    # extract dipole free list
-    without_dipoles = np.empty(len(queue) + len(pairs), dtype=np.int64)
-    without_dipoles[0 : len(queue)] = queue
-    without_dipoles[len(queue) : len(queue) + len(pairs)] = pairs[:, 0]
-    # sort plus and minus
-    plus = without_dipoles[vortices[without_dipoles, 2] == 1]
-    minus = without_dipoles[vortices[without_dipoles, 2] == -1]
-    # build graph to represent clusters
+    positions = vortices[:, 0:2]
+    charges = vortices[:, 2]
+    dipoles, alive = _dipoles(positions, charges)
     cluster_graph = nx.Graph()
-    cluster_graph.add_nodes_from(pairs[:, 0])
-    cluster_graph.add_nodes_from(pairs[:, 1])
-    cluster_graph.add_edges_from(pairs.tolist())
-    cluster_graph.add_nodes_from(queue)
-    tree_plus = spatial.KDTree(vortices[plus, 0:2])
-    tree_minus = spatial.KDTree(vortices[minus, 0:2])
-    # RULE 2
-    grow_clusters(vortices, plus, minus, tree_plus, tree_minus, cluster_graph)
+    cluster_graph.add_nodes_from(alive.tolist())
+    cluster_graph.add_edges_from(_same_sign_edges(positions, charges, alive).tolist())
     cluster_graph = nx.minimum_spanning_tree(cluster_graph)
     clusters = nx.connected_components(cluster_graph)
     clusters = np.array([np.array(list(c)) for c in clusters], dtype=object)

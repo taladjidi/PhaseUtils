@@ -1,0 +1,118 @@
+"""Tests of cluster_vortices against the rules of Reeves et al. (arXiv:1209.5824)."""
+
+import math
+
+import numpy as np
+
+from PhaseUtils.velocity import cluster_vortices
+
+N_VORTICES = 80
+N_SEEDS = 50
+
+
+def as_sets(groups) -> set:
+    return {frozenset(int(i) for i in g) for g in groups}
+
+
+def nearest(xs, ys, i, among, want_opposite, q):
+    """Distance and index of the nearest vortex of `among` (opposite sign or not)."""
+    best = (math.inf, -1)
+    for j in among:
+        if j != i and (q[j] != q[i]) == want_opposite:
+            best = min(best, (math.hypot(xs[i] - xs[j], ys[i] - ys[j]), j))
+    return best
+
+
+def brute_dipoles(xs, ys, q):
+    alive = list(range(len(q)))
+    found = []
+    while True:
+        pairs = []
+        for i in alive:
+            d, j = min(
+                (math.hypot(xs[i] - xs[k], ys[i] - ys[k]), k) for k in alive if k != i
+            ) if len(alive) > 1 else (math.inf, -1)
+            if j > i and q[i] != q[j]:
+                d2, j2 = min(
+                    (math.hypot(xs[j] - xs[k], ys[j] - ys[k]), k)
+                    for k in alive
+                    if k != j
+                )
+                if j2 == i:
+                    pairs.append((i, j))
+        if not pairs:
+            return found, alive
+        found.extend(pairs)
+        gone = {i for p in pairs for i in p}
+        alive = [i for i in alive if i not in gone]
+
+
+def root(parent, i):
+    while parent[i] != i:
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    return i
+
+
+def brute_clusters(xs, ys, q, alive):
+    d_opp = {i: nearest(xs, ys, i, alive, True, q)[0] for i in alive}
+    parent = {i: i for i in alive}
+    for i in alive:
+        for j in alive:
+            if i < j and q[i] == q[j]:
+                d = math.hypot(xs[i] - xs[j], ys[i] - ys[j])
+                if d < min(d_opp[i], d_opp[j]):
+                    parent[root(parent, i)] = root(parent, j)
+    groups = {}
+    for i in alive:
+        groups.setdefault(root(parent, i), []).append(i)
+    return list(groups.values())
+
+
+def test_two_round_dipoles():
+    vortices = np.array(
+        [
+            [0, 0, 1],
+            [1, 0, -1],
+            [-3, 0, 1],
+            [4, 0, -1],
+            [100, 0, 1],
+            [101, 0, 1],
+            [0, 100, -1],
+            [1, 100, -1],
+        ],
+        dtype=np.float64,
+    )
+    dipoles, clusters, _ = cluster_vortices(vortices)
+    assert as_sets(dipoles) == {frozenset({0, 1}), frozenset({2, 3})}
+    assert as_sets(clusters) == {frozenset({4, 5}), frozenset({6, 7})}
+
+
+def test_matches_brute_force():
+    for seed in range(N_SEEDS):
+        rng = np.random.default_rng(seed)
+        vortices = np.empty((N_VORTICES, 3), dtype=np.float64)
+        vortices[:, :2] = rng.random((N_VORTICES, 2))
+        vortices[:, 2] = rng.choice([-1.0, 1.0], N_VORTICES)
+        xs, ys, q = vortices[:, 0], vortices[:, 1], vortices[:, 2]
+        found, alive = brute_dipoles(xs, ys, q)
+        expected = brute_clusters(xs, ys, q, alive)
+        dipoles, clusters, _ = cluster_vortices(vortices)
+        assert as_sets(dipoles) == as_sets(found), seed
+        assert as_sets(clusters) == as_sets(expected), seed
+
+
+def test_small_and_single_sign():
+    rng = np.random.default_rng(0)
+    for n in (0, 1, 2, 3):
+        vortices = np.empty((n, 3), dtype=np.float64)
+        vortices[:, :2] = rng.random((n, 2))
+        vortices[:, 2] = [1.0, -1.0, 1.0][:n]
+        dipoles, clusters, _ = cluster_vortices(vortices)
+        members = [int(i) for g in [*dipoles, *clusters] for i in g]
+        assert sorted(members) == list(range(n))
+    vortices = np.ones((10, 3), dtype=np.float64)
+    vortices[:, :2] = rng.random((10, 2))
+    dipoles, clusters, _ = cluster_vortices(vortices)
+    assert len(dipoles) == 0
+    assert as_sets(clusters) == {frozenset(range(10))}
