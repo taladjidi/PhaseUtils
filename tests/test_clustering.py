@@ -3,8 +3,9 @@
 import math
 
 import numpy as np
+import pytest
 
-from PhaseUtils.velocity import cluster_vortices
+from PhaseUtils.velocity import ck, cluster_vortices
 
 N_VORTICES = 80
 N_SEEDS = 50
@@ -116,3 +117,26 @@ def test_small_and_single_sign():
     dipoles, clusters, _ = cluster_vortices(vortices)
     assert len(dipoles) == 0
     assert as_sets(clusters) == {frozenset(range(10))}
+
+
+def test_ck_same_sign():
+    rng = np.random.default_rng(0)
+    vortices = np.ones((200, 3), dtype=np.float32)
+    vortices[:, :2] = rng.random((200, 2))
+    assert ck(vortices, 4) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_ck_checkerboard():
+    ix, iy = np.meshgrid(np.arange(20), np.arange(20))
+    vortices = np.stack(
+        [ix.ravel(), iy.ravel(), (-1.0) ** (ix + iy).ravel()], axis=1
+    ).astype(np.float32)
+    assert ck(vortices, 2) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_ck_random_signs():
+    rng = np.random.default_rng(0)
+    vortices = np.empty((4000, 3), dtype=np.float32)
+    vortices[:, :2] = rng.random((4000, 2))
+    vortices[:, 2] = rng.choice([-1.0, 1.0], 4000)
+    assert abs(ck(vortices, 4) - 0.5) < 0.05

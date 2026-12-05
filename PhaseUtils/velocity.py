@@ -965,7 +965,11 @@ def cluster_radii(
     boundscheck=False,
 )
 def _ck(vortices: np.ndarray, neighbors: np.ndarray) -> float:
-    """Correlation kernel
+    """Fraction of same-sign vortices among the k nearest neighbors.
+
+    C_k is 0.5 for random signs and larger for clustering, as the C_B of White,
+    Barenghi and Proukakis (arXiv:1204.1519); their distance cutoff is not
+    applied.
 
     Args:
         vortices (np.ndarray): Vortices array (x, y, l)
@@ -979,16 +983,21 @@ def _ck(vortices: np.ndarray, neighbors: np.ndarray) -> float:
     c = 0
     for i in numba.prange(N):
         for j in range(k):
-            c += abs(vortices[i, 2] * vortices[j, 2]) / (2 * k * N)
+            c += abs(vortices[i, 2] + vortices[neighbors[i, j], 2]) / (2 * k * N)
     return c
 
 
 def ck(vortices: np.ndarray, k: int) -> float:
-    """Computes the correlation function C_k of an array of vortices by building a KDTree to
-    speed up nearest neighbor search
+    """Compute the correlation function.
+
+    C_k is the fraction of same-sign vortices among the k nearest neighbors
+    (0.5 for random signs), the C_B of White, Barenghi and Proukakis
+    (arXiv:1204.1519); their distance cutoff is not applied. The neighbors are
+    found with a KDTree.
 
     Args:
-        vortices (np.ndarray): Vortices array (x,y,l)
+        vortices (np.ndarray): Vortices array (x,y,l), must be float32 (the
+          compiled signature)
         k (int): The kth neighbor up until which to compute the correlation
 
     Returns:
