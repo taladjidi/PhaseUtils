@@ -140,3 +140,27 @@ def test_ck_random_signs():
     vortices[:, :2] = rng.random((4000, 2))
     vortices[:, 2] = rng.choice([-1.0, 1.0], 4000)
     assert abs(ck(vortices, 4) - 0.5) < 0.05
+
+
+def test_ties_alternating_square():
+    vortices = np.array(
+        [[0, 0, 1], [1, 1, 1], [1, 0, -1], [0, 1, -1]], dtype=np.float64
+    )
+    dipoles, clusters, _ = cluster_vortices(vortices)
+    assert as_sets(dipoles) == {frozenset({0, 2}), frozenset({1, 3})}
+    assert len(clusters) == 0
+
+
+def test_tie_between_rules():
+    vortices = np.array(
+        [[0, 0, 1], [0, 5, 1], [-5, 0, -1], [-5, 1, -1]], dtype=np.float64
+    )
+    dipoles, clusters, _ = cluster_vortices(vortices)
+    assert len(dipoles) == 0
+    assert as_sets(clusters) == {frozenset({0}), frozenset({1}), frozenset({2, 3})}
+
+
+def test_ck_refuses_too_many_neighbours():
+    vortices = np.ones((3, 3), dtype=np.float32)
+    with pytest.raises(ValueError):
+        ck(vortices, 3)
