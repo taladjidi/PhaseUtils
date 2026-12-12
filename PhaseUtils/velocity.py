@@ -5,543 +5,67 @@ Created on Wed Sep 14 20:45:44 2022
 @author: Tangui Aladjidi
 """
 
-from scipy import spatial
-from numba import cuda
 import numba
-import matplotlib.pyplot as plt
-import math
 import numpy as np
-import pyfftw
-import pickle
-import networkx as nx
-import multiprocessing
-from matplotlib import colors
-from scipy import spatial, special
+from scipy import fft, sparse, spatial, special
+from scipy.sparse import csgraph
 
-# cupy available logic
-try:
-    import cupy as cp
-
-    CUPY_AVAILABLE = True
-except ImportError:
-    CUPY_AVAILABLE = False
-if CUPY_AVAILABLE:
-    from numba import cuda
-    import cupyx.scipy.ndimage as ndimage_cp
-
-pyfftw.config.NUM_THREADS = multiprocessing.cpu_count()
-pyfftw.config.PLANNER_EFFORT = "FFTW_ESTIMATE"
-pyfftw.interfaces.cache.enable()
-
-# try to load previous fftw wisdom
-try:
-    with open("fft.wisdom", "rb") as file:
-        wisdom = pickle.load(file)
-        pyfftw.import_wisdom(wisdom)
-except FileNotFoundError:
-    print("No FFT wisdom found, starting over ...")
-
-if CUPY_AVAILABLE:
-    import cupyx
-
-    def az_avg_cp(image: cp.ndarray, center: tuple) -> cp.ndarray:
-        """Calculates the azimuthally averaged radial profile.
-
-        Args:
-            image (cp.ndarray): The 2D image
-            center (tuple): The [x,y] pixel coordinates used as the center.
-            Defaults to None,
-            which then uses the center of the image (including fractional pixels).
-
-        Returns:
-            cp.ndarray: prof the radially averaged profile
-        """
-        sx, sy = image.shape
-        X, Y = cp.ogrid[0:sx, 0:sy]
-        r = cp.hypot(X - center[1], Y - center[0])
-        rbin = cp.round(r).astype(np.uint64)
-        radial_mean = ndimage_cp.mean(
-            image, labels=rbin, index=cp.arange(0, r.max() + 1)
-        )
-        return radial_mean
-
-    @cuda.jit(fastmath=True)
-    def phase_sum_cp(velo: cp.ndarray, cont: cp.ndarray, r: int) -> None:
-        """Computes the phase gradient winding in place with a plaquette radius r
-
-        Args:
-            velo (cp.ndarray): Velocity array induced from the phase.
-            velo[0, :, :] is d/dy phi (derivative along rows).
-            cont (cp.ndarray): output array
-            r (int): Radius of the plaquette circulation computation
-        Returns:
-            None
-        """
-        i, j = numba.cuda.grid(2)
-        if i < velo.shape[1] and j < velo.shape[2]:
-            # center of the plaquette
-            ii = (i + r // 2) % velo.shape[-2]
-            jj = (j + r // 2) % velo.shape[-1]
-            for k in range(0, r + 1):
-                cont[ii, jj] += velo[0, i, (j + k) % velo.shape[-1]]
-                cont[ii, jj] -= velo[
-                    0, (i + r) % velo.shape[-2], (j + k) % velo.shape[-1]
-                ]
-                cont[ii, jj] += velo[
-                    1, (i + k) % velo.shape[-2], (j + r) % velo.shape[-1]
-                ]
-                cont[ii, jj] -= velo[1, (i + k) % velo.shape[-2], j]
-
-    def velocity_cp(phase: cp.ndarray, dx: float = 1) -> cp.ndarray:
-        """Returns the velocity from the phase
-
-        Args:
-            phase (np.ndarray): The field phase
-            dx (float, optional): the pixel size in m. Defaults to 1 (adimensional).
-
-        Returns:
-            np.ndarray: The velocity field [vx, vy]
-        """
-        # 1D unwrap
-        phase_unwrap = cp.empty((2, phase.shape[0], phase.shape[1]), dtype=np.float32)
-        phase_unwrap[0, :, :] = cp.unwrap(phase, axis=1)
-        phase_unwrap[1, :, :] = cp.unwrap(phase, axis=0)
-        # gradient reconstruction
-        velo = cp.empty((2, phase.shape[0], phase.shape[1]), dtype=np.float32)
-        velo[0, :, :] = cp.gradient(phase_unwrap[0, :, :], dx, axis=1)
-        velo[1, :, :] = cp.gradient(phase_unwrap[1, :, :], dx, axis=0)
-        return velo
-
-    def velocity_fft_cp(field: cp.ndarray, dx: float = 1) -> cp.ndarray:
-        """Compute velocity from the field.
-
-        Args:
-            field (cp.ndarray): The field to compute the velocity
-            dx (float, optional): pixel size in m. Defaults to 1.
-
-        Returns:
-            cp.ndarray: the velocity field [vx, vy], in rad per unit of dx
-            (rad/m for dx in m)
-        """
-        rho = field.real * field.real + field.imag * field.imag
-        # prepare K matrix
-        kx = 2 * np.pi * cp.fft.fftfreq(field.shape[-1], dx)
-        ky = 2 * np.pi * cp.fft.fftfreq(field.shape[-2], dx)
-        K = cp.array(cp.meshgrid(kx, ky))
-        K = cp.array(cp.meshgrid(kx, ky))
-        # gradient reconstruction
-        velo = cp.fft.ifft2(1j * K * cp.fft.fft2(field))
-        velo[0, :, :] = cp.imag(cp.conj(field) * velo[0, :, :]) / rho
-        velo[1, :, :] = cp.imag(cp.conj(field) * velo[1, :, :]) / rho
-        velo[~cp.isfinite(velo)] = 0
-        velo = velo.astype(np.float32)
-        return velo
-
-    def helmholtz_decomp_cp(
-        field: np.ndarray, plot: bool = False, dx: float = 1, regularize: bool = True
-    ) -> tuple:
-        """Decomposes a phase picture into compressible and incompressible velocities
-
-        Args:
-            field (np.ndarray): 2D array of the field
-            plot (bool, optional): Final plots. Defaults to True.
-            dx (float, optional): Spatial sampling size in m. Defaults to 1.
-            regularize (bool, optional): Whether to multiply speed by the amplitude or not.
-        Returns:
-            tuple: (velo, v_inc, v_comp) a tuple containing the velocity field,
-            the incompressible velocity and compressible velocity, in rad per
-            unit of dx (rad/m for dx in m).
-        """
-        sy, sx = field.shape
-        # meshgrid in k space
-        kx = 2 * np.pi * cp.fft.rfftfreq(sx, d=dx)
-        ky = 2 * np.pi * cp.fft.fftfreq(sy, d=dx)
-        K = cp.array(cp.meshgrid(kx, ky))
-        if regularize:
-            velo = cp.abs(field) * velocity_fft_cp(field, dx)
-        else:
-            velo = velocity_fft_cp(field, dx)
-        v_tot = cp.hypot(velo[0], velo[1])
-        V_k = cp.fft.rfft2(velo)
-        # Helmohltz decomposition fot the compressible part
-        V_comp = -1j * cp.sum(V_k * K, axis=0) / ((cp.sum(K**2, axis=0)) + 1e-15)
-        v_comp = cp.fft.irfft2(1j * V_comp * K)
-        # Helmohltz decomposition fot the incompressible part
-        v_inc = velo - v_comp
-        if plot:
-            flow_inc = cp.hypot(v_inc[0], v_inc[1])
-            flow_comp = cp.hypot(v_comp[0], v_comp[1])
-            YY, XX = np.indices(flow_comp.shape)
-            fig, ax = plt.subplots(2, 2, figsize=[12, 9])
-            im0 = ax[0, 0].imshow(v_tot.get())
-            ax[0, 0].set_title(r"$|v^{tot}|$")
-            ax[0, 0].set_xlabel("x")
-            ax[0, 0].set_ylabel("y")
-            fig.colorbar(im0, ax=ax[0, 0])
-
-            im1 = ax[0, 1].imshow(flow_inc.get())
-            ax[0, 1].set_title(r"$|v^{inc}|$")
-            ax[0, 1].set_xlabel("x")
-            ax[0, 1].set_ylabel("y")
-            fig.colorbar(im1, ax=ax[0, 1])
-
-            im2 = ax[1, 0].imshow(flow_comp.get())
-            ax[1, 0].streamplot(
-                XX,
-                YY,
-                v_comp[0].get(),
-                v_comp[1].get(),
-                density=2.5,
-                color="white",
-                linewidth=1,
-            )
-            ax[1, 0].set_title(r"$|v^{comp}|$")
-            ax[1, 0].set_xlabel("x")
-            ax[1, 0].set_ylabel("y")
-            fig.colorbar(im2, ax=ax[1, 0])
-
-            # flows are calculated by streamplot
-            im3 = ax[1, 1].imshow(flow_inc.get(), cmap="viridis")
-            ax[1, 1].streamplot(
-                XX,
-                YY,
-                v_inc[0].get(),
-                v_inc[1].get(),
-                density=2.5,
-                color="white",
-                linewidth=1,
-            )
-            ax[1, 1].set_title(r"$v^{inc}$")
-            ax[1, 1].set_xlabel("x")
-            ax[1, 1].set_ylabel("y")
-            fig.colorbar(im3, ax=ax[1, 1], label=r"$|v^{inc}|$")
-            plt.show()
-        return velo, v_inc, v_comp
-
-    def energy_cp(ucomp: cp.ndarray, uinc: cp.ndarray) -> tuple:
-        """Computes the total energy contained in the given compressible
-        and incompressible velocities
-
-        Args:
-            ucomp (np.ndarray): Compressible velocity field
-            uinc (np.ndarray): Incompressible velocity field
-
-        Returns:
-            (Ucc, Uii): The total compressible and incompressible energies
-        """
-        # compressible
-        Uc = cp.abs(cp.fft.rfft2(ucomp)) ** 2
-        Ucc = cp.sum(Uc)
-
-        # incompressible
-        Ui = cp.abs(cp.fft.rfft2(uinc)) ** 2
-        Uii = cp.sum(Ui)
-
-        return Ucc, Uii
-
-    def energy_spectrum_cp(ucomp: cp.ndarray, uinc: cp.ndarray) -> cp.ndarray:
-        """Computes the compressible and incompressible energy spectra
-        using the Fourier transform of the velocity fields
-
-        Args:
-            ucomp (cp.ndarray): Compressible velocity field
-            uinc (cp.ndarray): Incompressible velocity field
-
-        Returns:
-            (Ucc, Uii) cp.ndarray: The array containing the compressible / incompressible
-            energies as a function of the wavevector k
-        """
-
-        # compressible
-        Uc = cp.fft.fftshift(cp.fft.fft2(ucomp))
-        Uc = Uc.real * Uc.real + Uc.imag * Uc.imag
-        Uc = Uc.sum(axis=0)
-        Ucc = az_avg_cp(Uc, center=(Uc.shape[1] // 2, Uc.shape[0] // 2))
-
-        # incompressible
-        Ui = cp.fft.fftshift(cp.fft.fft2(uinc))
-        Ui = Ui.real * Ui.real + Ui.imag * Ui.imag
-        Ui = Ui.sum(axis=0)
-        Uii = az_avg_cp(Ui, center=(Ui.shape[1] // 2, Ui.shape[0] // 2))
-
-        return Ucc, Uii
-
-    def vortex_detection_cp(
-        phase: cp.ndarray, plot: bool = False, r: int = 1
-    ) -> cp.ndarray:
-        """Detects the vortex positions using circulation calculation
-
-        Args:
-            phase (np.ndarray): Phase field.
-            plot (bool, optional): Whether to plot the result or not. Defaults to True.
-            r (int or list, optionnal): Radius of the plaquette. Defaults to 1.
-            If the radius is a list, will compute the winding for each radius and then
-            compare the results for each radius by taking the logical AND between the
-            vortices found at each radius.
-
-        Returns:
-            np.ndarray: A list of the vortices position and charge
-        """
-        velo = velocity_cp(phase)
-        if isinstance(r, int):
-            if r > 1:
-                windings = cp.zeros(
-                    (r, phase.shape[-2], phase.shape[-1]), dtype=np.float32
-                )
-            else:
-                windings = cp.zeros_like(velo[0], dtype=np.float32)
-        elif isinstance(r, list):
-            windings = cp.zeros(
-                (len(r), phase.shape[-2], phase.shape[-1]), dtype=np.float32
-            )
-        else:
-            windings = cp.zeros_like(velo[0], dtype=np.float32)
-        tpb = 32
-        bpgx = math.ceil(phase.shape[0] / tpb)
-        bpgy = math.ceil(phase.shape[1] / tpb)
-        if isinstance(r, int):
-            if r > 1:
-                for ir in range(r):
-                    phase_sum_cp[(bpgx, bpgy), (tpb, tpb)](
-                        velo, windings[ir, :, :], ir + 1
-                    )
-                cond_plus = windings > 2 * np.pi
-                cond_plus = cond_plus.all(axis=0)
-                cond_minus = windings < -2 * np.pi
-                cond_minus = cond_minus.all(axis=0)
-            else:
-                phase_sum_cp[(bpgx, bpgy), (tpb, tpb)](velo, windings, r)
-                cond_plus = windings > 2 * np.pi
-                cond_minus = windings < -2 * np.pi
-
-        elif isinstance(r, list):
-            for ir, rr in enumerate(r):
-                phase_sum_cp[(bpgx, bpgy), (tpb, tpb)](velo, windings[ir, :, :], rr)
-            cond_plus = windings > 2 * np.pi
-            cond_plus = cond_plus.all(axis=0)
-            cond_minus = windings < -2 * np.pi
-            cond_minus = cond_minus.all(axis=0)
-
-        else:
-            phase_sum_cp[(bpgx, bpgy), (tpb, tpb)](velo, windings, r)
-            cond_plus = windings > 2 * np.pi
-            cond_minus = windings < -2 * np.pi
-        plus_y, plus_x = cp.where(cond_plus)
-        minus_y, minus_x = cp.where(cond_minus)
-        vortices = cp.zeros((len(plus_x) + len(minus_x), 3), dtype=np.float32)
-        vortices[0 : len(plus_x), 0] = plus_x
-        vortices[0 : len(plus_x), 1] = plus_y
-        vortices[0 : len(plus_x), 2] = 1
-        vortices[len(plus_x) :, 0] = minus_x
-        vortices[len(plus_x) :, 1] = minus_y
-        vortices[len(plus_x) :, 2] = -1
-        if plot:
-            if windings.ndim == 3:
-                windings = windings.mean(axis=0)
-            fig, ax = plt.subplots(1, 2, figsize=[8, 4])
-            im0 = ax[0].imshow(phase.get(), cmap="twilight_shifted")
-            im1 = ax[1].imshow(
-                windings.get(), cmap="seismic", norm=colors.CenteredNorm(vcenter=0)
-            )
-            ax[0].scatter(
-                vortices[:, 0].get(),
-                vortices[:, 1].get(),
-                c=vortices[:, 2].get(),
-                cmap="bwr",
-            )
-            fig.colorbar(im0, ax=ax[0], shrink=0.5, label="Vorticity")
-            fig.colorbar(im1, ax=ax[1], shrink=0.5, label="Winding")
-            plt.show()
-        return vortices
-
-    @cuda.jit(cache=True, fastmath=True)
-    def _distance_matrix(dist: cp.ndarray, x: cp.ndarray, y: cp.ndarray) -> None:
-        """Compute distance matrix using CUDA
-
-        Args:
-            x (cp.ndarray): Nd array of points
-            y (cp.ndarray): Nd array of points
-        """
-        i, j = numba.cuda.grid(2)
-        if i < x.shape[0] and j < y.shape[0]:
-            if j >= i:
-                dist[i, j] += math.sqrt(
-                    (x[i, 0] - y[j, 0]) ** 2 + (x[i, 1] - y[j, 1]) ** 2
-                )
-                dist[j, i] = dist[i, j]
-
-    @cuda.jit(cache=True, fastmath=True)
-    def _build_condition(
-        condition: cp.ndarray, dist: cp.ndarray, bins: cp.ndarray
-    ) -> None:
-        """Constructs the array that represents the vortices pair i, j to consider
-        in the bin k.
-
-        Args:
-            condition (cp.ndarray): Boolean array of shape (k, i, j) where k is an index
-            running in the number of bins, i and j in the number of vortices.
-            dist (cp.ndarray): Distance matrix where D_ij is the distance between the
-            vortex i and j.
-            bins (cp.ndarray): The disk shells of radius r and width d within which we
-            compute the correlations between a vortex and all vortices lying in a bin.
-        """
-        i, j, k = numba.cuda.grid(3)
-        if i < condition.shape[0] and j < condition.shape[1] and k < len(bins):
-            condition[k - 1, i, j] = dist[i, j] > bins[k - 1]
-            condition[k - 1, i, j] &= dist[i, j] < bins[k]
-
-    @cuda.jit(cache=True, fastmath=True)
-    def _correlate(
-        corr: cp.ndarray, vortices: cp.ndarray, bins: cp.ndarray, condition: cp.ndarray
-    ) -> None:
-        """Compute the actual correlation function
-
-        Args:
-            corr (cp.ndarray): Output array
-            vortices (cp.ndarray): Vortices array where v_i = (x, y, l)
-            bins (cp.ndarray): Disk shells in which to consider vortices for the correlation
-            calculation
-            condition (cp.ndarray): Which vortices to consider
-        """
-        d = bins[1] - bins[0]
-        i, j, k = numba.cuda.grid(3)
-        if i < condition.shape[0] and j < condition.shape[1] and k < len(bins):
-            if condition[k - 1, i, j]:
-                r = abs(bins[k] - d / 2)
-                corr[k - 1] += (
-                    1
-                    / (2 * np.pi * r * d * vortices.shape[0])
-                    * vortices[i, 2]
-                    * vortices[j, 2]
-                )
-
-    def pair_correlations_cp(vortices: cp.ndarray, bins: cp.ndarray) -> cp.ndarray:
-        """Computes the pair correlation function for a given vortex array.
-        See PHYSICAL REVIEW E 95, 052144 (2017) eq.12
-
-        Args:
-            vortices (np.ndarray): Vortices array
-            bins (np.ndarray): bins of distance in which to compute the
-            correlation function
-
-        Returns:
-            np.ndarray: The correlation function of length len(bins)
-        """
-        corr = cp.zeros(len(bins) - 1)
-        # compute distance matrix of vortices
-        dist_matrix = cp.zeros((vortices.shape[0], vortices.shape[0]), dtype=np.float32)
-        tpb = 32
-        bpgx = math.ceil(dist_matrix.shape[0] / tpb)
-        bpgy = math.ceil(dist_matrix.shape[1] / tpb)
-        _distance_matrix[(bpgx, bpgy), (tpb, tpb)](
-            dist_matrix, vortices[:, 0:2], vortices[:, 0:2]
-        )
-        condition = cp.zeros(
-            (len(bins), dist_matrix.shape[0], dist_matrix.shape[1]), dtype=np.bool8
-        )
-        tpb = 16
-        tpbz = 4
-        bpgx = math.ceil(dist_matrix.shape[0] / tpb)
-        bpgy = math.ceil(dist_matrix.shape[1] / tpb)
-        bpgz = math.ceil(len(bins / tpb))
-        _build_condition[(bpgx, bpgy, bpgz), (tpb, tpb, tpbz)](
-            condition, dist_matrix, bins
-        )
-        _correlate[(bpgx, bpgy, bpgz), (tpb, tpb, tpbz)](
-            corr, vortices, bins, condition
-        )
-        return corr
-
-    def drag_force_cp(psi: cp.ndarray, U: cp.ndarray) -> np.ndarray:
-        """Computes the drag force considering an obstacle map U(r)
-        and an intensity map I(r)
-
-        Args:
-            psi (cp.ndarray): Intensity map
-            U (cp.ndarray): Potential map
-
-        Returns:
-            fx, fy (np.ndarray): The drag force in a.u
-        """
-        if U.dtype == np.complex64:
-            U = cp.real(U)
-        gradx = cp.gradient(U, axis=-1)
-        grady = cp.gradient(U, axis=-2)
-        fx = cp.sum(-gradx * psi, axis=(-2, -1))
-        fy = cp.sum(-grady * psi, axis=(-2, -1))
-        if psi.ndim == 3:
-            f = np.zeros((psi.shape[0], 2))
-            f[:, 0] = fx.get()
-            f[:, 1] = fy.get()
-            return f
-        else:
-            return np.array([fx.get(), fy.get()])
+FFT_WORKERS = -1  # threads of scipy.fft: -1 uses every CPU core
+# rad^2 per unit of dx^2, added to |k|^2: the k = 0 mode divides 0 by it, not by 0
+K2_REGULARIZATION = 1e-15
 
 
-@numba.njit(parallel=True, cache=True, fastmath=True, boundscheck=False)
+def _radial_bins(shape: tuple, center: tuple) -> np.ndarray:
+    """Rounded distance of every pixel to the center, flattened.
+
+    Args:
+        shape (tuple): Image shape (rows, columns).
+        center (tuple): The [x, y] pixel coordinates of the center.
+
+    Returns:
+        np.ndarray: Distances rounded to the nearest integer (half to even),
+          shape (rows * columns,).
+    """
+    y2 = (np.arange(shape[0]) - center[1]) ** 2
+    x2 = (np.arange(shape[1]) - center[0]) ** 2
+    r = np.sqrt(y2[:, None] + x2[None, :])
+    return np.rint(r, out=r).astype(np.intp).ravel()
+
+
 def az_avg(image: np.ndarray, center: tuple) -> np.ndarray:
     """Calculates the azimuthally averaged radial profile.
 
+    Bin n holds the pixels whose distance to the center rounds to n.
+
     Args:
         image (np.ndarray): The 2D image
-        center (tuple): The [x,y] pixel coordinates used as the center. Defaults to None,
-        which then uses the center of the image (including fractional pixels).
+        center (tuple): The [x, y] pixel coordinates used as the center.
 
     Returns:
-        np.ndarray: prof the radially averaged profile
+        np.ndarray: The radially averaged profile, one bin per pixel of
+          radius up to the farthest pixel; an empty bin is 0.
     """
-    # Calculate the indices from the image
-    max_r = max(
-        [
-            np.hypot(center[0], center[1]),
-            np.hypot(center[0] - image.shape[1], center[1]),
-            np.hypot(center[0] - image.shape[1], center[1] - image.shape[0]),
-            np.hypot(center[0], center[1] - image.shape[0]),
-        ]
-    )
-    r = np.arange(1, int(max_r) + 1, 1)
-    prof = np.zeros_like(r, dtype=np.float64)
-    prof_counts = np.zeros_like(r, dtype=np.uint64)
-    for i in numba.prange(image.shape[0]):
-        for j in range(image.shape[1]):
-            dist = round(np.hypot(i - center[1], j - center[0]))
-            prof[dist] += image[i, j]
-            prof_counts[dist] += 1
-    prof /= prof_counts
-    return prof
+    bins = _radial_bins(image.shape, center)
+    sums = np.bincount(bins, weights=image.ravel())
+    counts = np.bincount(bins)
+    return np.divide(sums, counts, out=np.zeros_like(sums), where=counts > 0)
 
 
-@numba.njit(parallel=True, cache=True, fastmath=True, boundscheck=False)
 def az_sum(image: np.ndarray, center: tuple) -> np.ndarray:
-    """Calculates the azimuthally sum radial profile.
+    """Calculates the azimuthally summed radial profile.
+
+    Bin n holds the pixels whose distance to the center rounds to n, so the
+    profile sums to image.sum().
 
     Args:
         image (np.ndarray): The 2D image
-        center (tuple): The [x,y] pixel coordinates used as the center. Defaults to None,
-        which then uses the center of the image (including fractional pixels).
+        center (tuple): The [x, y] pixel coordinates used as the center.
 
     Returns:
-        np.ndarray: prof the radially averaged profile
+        np.ndarray: The radially summed profile, one bin per pixel of radius
+          up to the farthest pixel.
     """
-    # Calculate the indices from the image
-    max_r = max(
-        [
-            np.hypot(center[0], center[1]),
-            np.hypot(center[0] - image.shape[1], center[1]),
-            np.hypot(center[0] - image.shape[1], center[1] - image.shape[0]),
-            np.hypot(center[0], center[1] - image.shape[0]),
-        ]
-    )
-    r = np.arange(1, int(max_r) + 1, 1)
-    prof = np.zeros_like(r, dtype=np.float64)
-    prof_counts = np.zeros_like(r, dtype=np.uint64)
-    for i in numba.prange(image.shape[0]):
-        for j in range(image.shape[1]):
-            dist = round(np.hypot(i - center[1], j - center[0]))
-            prof[dist] += image[i, j]
-            prof_counts[dist] += 1
-    # prof /= prof_counts
-    return prof
+    return np.bincount(_radial_bins(image.shape, center), weights=image.ravel())
 
 
 @numba.njit(
@@ -587,7 +111,8 @@ def velocity(phase: np.ndarray, dx: float = 1) -> np.ndarray:
         dx (float, optional): the pixel size in m. Defaults to 1 (adimensional).
 
     Returns:
-        np.ndarray: The velocity field [vx, vy]
+        np.ndarray: The velocity field [vx, vy]. Phase steps larger than
+        pi per pixel alias (np.unwrap).
     """
     # 1D unwrap
     phase_unwrap = np.empty((2, phase.shape[0], phase.shape[1]), dtype=np.float32)
@@ -600,38 +125,16 @@ def velocity(phase: np.ndarray, dx: float = 1) -> np.ndarray:
     return velo
 
 
-def velocity_fft(phase: np.ndarray, dx: float = 1) -> np.ndarray:
-    """Returns the velocity from the phase using an fft to compute
-    the gradient
-
-    Args:
-        phase (np.ndarray): The field phase
-        dx (float, optional): the pixel size in m. Defaults to 1 (adimensional).
-
-    Returns:
-        np.ndarray: The velocity field [vx, vy]
-    """
-    # 1D unwrap
-    phase_unwrap = np.empty((2, phase.shape[-2], phase.shape[-1]), dtype=np.float32)
-    phase_unwrap[0, :, :] = np.unwrap(phase, axis=-1)
-    phase_unwrap[1, :, :] = np.unwrap(phase, axis=-2)
-    # prepare K matrix
-    kx = np.fft.fftfreq(phase.shape[-1], dx)
-    ky = np.fft.fftfreq(phase.shape[-2], dx)
-    Kx, Ky = np.meshgrid(kx, ky)
-    # gradient reconstruction
-    velo = np.empty((2, phase.shape[-2], phase.shape[-1]), dtype=np.float32)
-    velo[0, :, :] = np.fft.ifft2(Kx * np.fft.fft2(phase_unwrap[0, :, :]))
-    velo[1, :, :] = np.fft.ifft2(Ky * np.fft.fft2(phase_unwrap[1, :, :]))
-    return velo
-
-
 def helmholtz_decomp(field: np.ndarray, plot=False, dx: float = 1) -> tuple:
     """Decomposes a phase picture into compressible and incompressible velocities
 
+    The velocity is weighted by the amplitude, |field| * grad(phase), and
+    projected with periodic boundaries. The uniform flow (k = 0) is both
+    divergence and curl free: it is put in v_inc.
+
     Args:
         field (np.ndarray): 2D array of the field
-        plot (bool, optional): Final plots. Defaults to True.
+        plot (bool, optional): Final plots (needs matplotlib). Defaults to False.
         dx (float, optional): Spatial sampling size in m. Defaults to 1.
     Returns:
         tuple: (velo, v_inc, v_comp) a tuple containing the velocity field,
@@ -640,109 +143,126 @@ def helmholtz_decomp(field: np.ndarray, plot=False, dx: float = 1) -> tuple:
     """
     sy, sx = field.shape
     # meshgrid in k space
-    kx = 2 * np.pi * np.fft.rfftfreq(sx, d=dx)
-    ky = 2 * np.pi * np.fft.fftfreq(sy, d=dx)
+    kx = 2 * np.pi * fft.rfftfreq(sx, d=dx)
+    ky = 2 * np.pi * fft.fftfreq(sy, d=dx)
     K = np.array(np.meshgrid(kx, ky))
-    phase = np.angle(field)
-    velo = np.abs(field) * velocity(phase, dx)
+    velo = np.abs(field) * velocity(np.angle(field), dx)
+    V_k = fft.rfft2(velo, workers=FFT_WORKERS)
 
-    v_tot = np.hypot(velo[0], velo[1])
-    V_k = pyfftw.interfaces.numpy_fft.rfft2(velo)
+    # Helmholtz decomposition for the compressible part
+    V_comp = -1j * np.sum(V_k * K, axis=0) / (np.sum(K**2, axis=0) + K2_REGULARIZATION)
+    v_comp = fft.irfft2(1j * V_comp * K, s=(sy, sx), workers=FFT_WORKERS)
 
-    # Helmholtz decomposition fot the compressible part
-    V_comp = -1j * np.sum(V_k * K, axis=0) / ((np.sum(K**2, axis=0)) + 1e-15)
-    v_comp = pyfftw.interfaces.numpy_fft.irfft2(1j * V_comp * K)
-
-    # Helmholtz decomposition fot the incompressible part
+    # Helmholtz decomposition for the incompressible part
     v_inc = velo - v_comp
-    # save FFT wisdom
-    with open("fft.wisdom", "wb") as file:
-        wisdom = pyfftw.export_wisdom()
-        pickle.dump(wisdom, file)
     if plot:
-        flow = np.hypot(v_inc[0], v_inc[1])
-        YY, XX = np.indices(flow.shape)
-        fig, ax = plt.subplots(2, 2, figsize=[12, 9])
-        im0 = ax[0, 0].imshow(v_tot)
-        ax[0, 0].set_title(r"$|v^{tot}|$")
-        ax[0, 0].set_xlabel("x")
-        ax[0, 0].set_ylabel("y")
-        fig.colorbar(im0, ax=ax[0, 0])
-
-        im1 = ax[0, 1].imshow(flow)
-        ax[0, 1].set_title(r"$|v^{inc}|$")
-        ax[0, 1].set_xlabel("x")
-        ax[0, 1].set_ylabel("y")
-        fig.colorbar(im1, ax=ax[0, 1])
-
-        im2 = ax[1, 0].imshow(np.hypot(v_comp[0], v_comp[1]))
-        ax[1, 0].set_title(r"$|v^{comp}|$")
-        ax[1, 0].set_xlabel("x")
-        ax[1, 0].set_ylabel("y")
-        fig.colorbar(im2, ax=ax[1, 0])
-
-        # flows are calculated by streamplot
-        im3 = ax[1, 1].imshow(flow, cmap="viridis")
-        ax[1, 1].streamplot(
-            XX, YY, v_inc[0], v_inc[1], density=2, color="white", linewidth=0.5
-        )
-        ax[1, 1].set_title(r"$v^{inc}$")
-        ax[1, 1].set_xlabel("x")
-        ax[1, 1].set_ylabel("y")
-        fig.colorbar(im3, ax=ax[1, 1], label=r"$|v^{inc}|$")
-        plt.show()
-
+        _plot_helmholtz(velo, v_inc, v_comp)
     return velo, v_inc, v_comp
 
 
-def energy(ucomp: np.ndarray, uinc: np.ndarray) -> tuple:
+def _plot_helmholtz(velo: np.ndarray, v_inc: np.ndarray, v_comp: np.ndarray) -> None:
+    """Show the moduli of the velocities and the streamlines of v_inc.
+
+    Args:
+        velo (np.ndarray): Velocity field [vx, vy].
+        v_inc (np.ndarray): Incompressible velocity.
+        v_comp (np.ndarray): Compressible velocity.
+    """
+    import matplotlib.pyplot as plt
+
+    flow = np.hypot(v_inc[0], v_inc[1])
+    YY, XX = np.indices(flow.shape)
+    fig, ax = plt.subplots(2, 2, figsize=[12, 9])
+    im0 = ax[0, 0].imshow(np.hypot(velo[0], velo[1]))
+    ax[0, 0].set_title(r"$|v^{tot}|$")
+    ax[0, 0].set_xlabel("x")
+    ax[0, 0].set_ylabel("y")
+    fig.colorbar(im0, ax=ax[0, 0])
+
+    im1 = ax[0, 1].imshow(flow)
+    ax[0, 1].set_title(r"$|v^{inc}|$")
+    ax[0, 1].set_xlabel("x")
+    ax[0, 1].set_ylabel("y")
+    fig.colorbar(im1, ax=ax[0, 1])
+
+    im2 = ax[1, 0].imshow(np.hypot(v_comp[0], v_comp[1]))
+    ax[1, 0].set_title(r"$|v^{comp}|$")
+    ax[1, 0].set_xlabel("x")
+    ax[1, 0].set_ylabel("y")
+    fig.colorbar(im2, ax=ax[1, 0])
+
+    # flows are calculated by streamplot
+    im3 = ax[1, 1].imshow(flow, cmap="viridis")
+    ax[1, 1].streamplot(
+        XX, YY, v_inc[0], v_inc[1], density=2, color="white", linewidth=0.5
+    )
+    ax[1, 1].set_title(r"$v^{inc}$")
+    ax[1, 1].set_xlabel("x")
+    ax[1, 1].set_ylabel("y")
+    fig.colorbar(im3, ax=ax[1, 1], label=r"$|v^{inc}|$")
+    plt.show()
+
+
+def _squared_norm(u: np.ndarray) -> float:
+    """Sum of |u|^2 over every element, accumulated in float64.
+
+    Args:
+        u (np.ndarray): Array of any shape.
+
+    Returns:
+        float: The sum.
+    """
+    return float(np.sum(np.abs(u) ** 2, dtype=np.float64))
+
+
+def energy(ucomp: np.ndarray, uinc: np.ndarray) -> tuple[float, float]:
     """Computes the total energy contained in the given compressible
     and incompressible velocities
 
+    The energy of u is sum_k |FFT(u)|^2 / (pixel count) over the full
+    spectrum and both components, which is sum |u|^2 over the pixels by
+    Parseval: it is computed in real space.
+
     Args:
-        ucomp (np.ndarray): Compressible velocity field
-        uinc (np.ndarray): Incompressible velocity field
+        ucomp (np.ndarray): Compressible velocity field [vx, vy]
+        uinc (np.ndarray): Incompressible velocity field [vx, vy]
 
     Returns:
         (Ucc, Uii): The total compressible and incompressible energies
     """
-    # compressible
-    Uc = np.abs(pyfftw.interfaces.numpy_fft.rfft2(ucomp)) ** 2
-    Ucc = np.sum(Uc)
+    return _squared_norm(ucomp), _squared_norm(uinc)
 
-    # incompressible
-    Ui = np.abs(pyfftw.interfaces.numpy_fft.rfft2(uinc)) ** 2
-    Uii = np.sum(Ui)
 
-    return Ucc, Uii
+def _radial_power(u: np.ndarray) -> np.ndarray:
+    """Power spectrum of a vector field summed over rings of |k|.
+
+    Args:
+        u (np.ndarray): Velocity field [vx, vy], shape (2, ny, nx).
+
+    Returns:
+        np.ndarray: sum of |FFT(u)|^2 / (ny * nx) over each ring, the ring n
+          holding the modes whose distance to k = 0 rounds to n pixels of k.
+    """
+    u_k = fft.fftshift(fft.fft2(u, workers=FFT_WORKERS), axes=(-2, -1))
+    power = np.sum(np.abs(u_k) ** 2, axis=0) / (u.shape[-2] * u.shape[-1])
+    return az_sum(power, center=(power.shape[1] // 2, power.shape[0] // 2))
 
 
 def energy_spectrum(ucomp: np.ndarray, uinc: np.ndarray) -> np.ndarray:
     """Computes the compressible and incompressible energy spectra
     using the Fourier transform of the velocity fields
 
+    Each spectrum sums to the matching energy() (Parseval).
+
     Args:
-        ucomp (np.ndarray): Compressible velocity field
-        uinc (np.ndarray): Incompressible velocity field
+        ucomp (np.ndarray): Compressible velocity field [vx, vy]
+        uinc (np.ndarray): Incompressible velocity field [vx, vy]
 
     Returns:
         (Ucc, Uii) np.ndarray: The array containing the compressible / incompressible
         energies as a function of the wavevector k
     """
-
-    # compressible
-    Uc = np.fft.fftshift(np.fft.fft2(ucomp))
-    Uc = Uc.real * Uc.real + Uc.imag * Uc.imag
-    Uc = Uc.sum(axis=0)
-    Ucc = az_sum(Uc, center=(Uc.shape[1] // 2, Uc.shape[0] // 2))
-
-    # incompressible
-    Ui = np.fft.fftshift(np.fft.fft2(uinc))
-    Ui = Ui.real * Ui.real + Ui.imag * Ui.imag
-    Ui = Ui.sum(axis=0)
-    Uii = az_sum(Ui, center=(Ui.shape[1] // 2, Ui.shape[0] // 2))
-
-    return Ucc, Uii
+    return _radial_power(ucomp), _radial_power(uinc)
 
 
 def vortex_detection(phase: np.ndarray, plot: bool = False, r: int = 1) -> np.ndarray:
@@ -750,7 +270,8 @@ def vortex_detection(phase: np.ndarray, plot: bool = False, r: int = 1) -> np.nd
 
     Args:
         phase (np.ndarray): Phase field.
-        plot (bool, optional): Whether to plot the result or not. Defaults to True.
+        plot (bool, optional): Whether to plot the result or not (needs
+          matplotlib). Defaults to False.
 
     Returns:
         np.ndarray: A list of the vortices position and charge
@@ -778,18 +299,30 @@ def vortex_detection(phase: np.ndarray, plot: bool = False, r: int = 1) -> np.nd
     vortices[len(plus_x) :, 1] = minus_y
     vortices[len(plus_x) :, 2] = -1
     if plot:
-        if windings.ndim == 3:
-            windings = windings.mean(axis=0)
-        fig, ax = plt.subplots(1, 2, figsize=[8, 4])
-        im0 = ax[0].imshow(phase, cmap="twilight_shifted")
-        im1 = ax[1].imshow(
-            windings, cmap="seismic", norm=colors.CenteredNorm(vcenter=0)
-        )
-        ax[0].scatter(vortices[:, 0], vortices[:, 1], c=vortices[:, 2], cmap="bwr")
-        fig.colorbar(im0, ax=ax[0], shrink=0.5, label="Vorticity")
-        fig.colorbar(im1, ax=ax[1], shrink=0.5, label="Winding")
-        plt.show()
+        _plot_vortices(phase, windings, vortices)
     return vortices
+
+
+def _plot_vortices(phase: np.ndarray, windings: np.ndarray, vortices: np.ndarray):
+    """Show the phase with the vortices and the windings.
+
+    Args:
+        phase (np.ndarray): Phase field.
+        windings (np.ndarray): Windings, (ny, nx) or (r, ny, nx).
+        vortices (np.ndarray): Vortices array (x, y, l).
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib import colors
+
+    if windings.ndim == 3:
+        windings = windings.mean(axis=0)
+    fig, ax = plt.subplots(1, 2, figsize=[8, 4])
+    im0 = ax[0].imshow(phase, cmap="twilight_shifted")
+    im1 = ax[1].imshow(windings, cmap="seismic", norm=colors.CenteredNorm(vcenter=0))
+    ax[0].scatter(vortices[:, 0], vortices[:, 1], c=vortices[:, 2], cmap="bwr")
+    fig.colorbar(im0, ax=ax[0], shrink=0.5, label="Vorticity")
+    fig.colorbar(im1, ax=ax[1], shrink=0.5, label="Winding")
+    plt.show()
 
 
 def _pair_distances(positions: np.ndarray) -> np.ndarray:
@@ -885,7 +418,29 @@ def _same_sign_edges(
     return np.stack([alive[i], alive[j]], axis=1).astype(np.int64)
 
 
-def cluster_vortices(vortices: np.ndarray) -> list:
+def _components(n: int, edges: np.ndarray) -> list:
+    """Connected components of an undirected graph.
+
+    Args:
+        n (int): Number of nodes, labelled 0 to n - 1.
+        edges (np.ndarray): Node pairs, shape (m, 2).
+
+    Returns:
+        list: One sorted int array of node labels per component, isolated
+          nodes included.
+    """
+    if n == 0:
+        return []
+    adjacency = sparse.coo_array(
+        (np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n, n)
+    )
+    n_components, labels = csgraph.connected_components(adjacency, directed=False)
+    order = np.argsort(labels, kind="stable")
+    sizes = np.bincount(labels, minlength=n_components)
+    return np.split(order, np.cumsum(sizes)[:-1])
+
+
+def cluster_vortices(vortices: np.ndarray) -> tuple:
     """Cluster the vortices into dipoles and same-sign clusters.
 
     Follows the two rules of Reeves et al., arXiv:1209.5824. (1) Opposite-sign
@@ -900,50 +455,64 @@ def cluster_vortices(vortices: np.ndarray) -> list:
         vortices (np.ndarray): Array of vortices [[x, y, l], ...]
 
     Returns:
-        list: dipoles (index pairs, shape (n_dipoles, 2)), clusters (one index
-          array per connected component, clusters of one vortex included) and
-          the graph of the vortices that are not in a dipole.
+        tuple: dipoles (index pairs, shape (n_dipoles, 2)), clusters (a list
+          with one sorted int64 index array per connected component, clusters
+          of one vortex included) and links (the rule-2 index pairs (i, j),
+          i < j, shape (n_links, 2)).
     """
     dist = _pair_distances(vortices[:, 0:2])
     charges = vortices[:, 2]
     dipoles, alive = _dipoles(dist, charges)
-    cluster_graph = nx.Graph()
-    cluster_graph.add_nodes_from(alive.tolist())
-    cluster_graph.add_edges_from(_same_sign_edges(dist, charges, alive).tolist())
-    cluster_graph = nx.minimum_spanning_tree(cluster_graph)
-    clusters = nx.connected_components(cluster_graph)
-    clusters = np.array([np.array(list(c)) for c in clusters], dtype=object)
-    return dipoles, clusters, cluster_graph
+    links = _same_sign_edges(dist, charges, alive)
+    # alive is sorted, so searchsorted maps vortex indices to graph nodes
+    nodes = _components(len(alive), np.searchsorted(alive, links))
+    clusters = [alive[c].astype(np.int64) for c in nodes]
+    return dipoles, clusters, links
 
 
-def cluster_histogram(clusters, plot: bool = True) -> np.ndarray:
+def cluster_histogram(clusters: list, plot: bool = False) -> tuple:
     """Returns a histogram of the number of members in the clusters
 
     Args:
-        clusters (np.ndarray): A set generator comprising of the vortices clustered in connected components
-        plot (bool): Wether to plot the histogram
+        clusters (list): Index arrays of the clusters, as from cluster_vortices
+        plot (bool): Whether to plot the histogram (needs matplotlib)
     Returns:
-        hist, bin_edges (np.ndarray): Returns an histogram of the size of the clusters
+        hist, bin_edges (np.ndarray): hist[n - 1] is the number of clusters of
+          n vortices, for n = 1 to the largest size; bin_edges are the
+          half-integers around each size. Both are empty but for the edge 0.5
+          when there is no cluster.
     """
-    lengths = np.array([len(c) for c in clusters])
-    hist, bin_edges = np.histogram(lengths, bins=np.max(lengths))
+    lengths = np.array([len(c) for c in clusters], dtype=np.int64)
+    hist = np.bincount(lengths)[1:]
+    bin_edges = np.arange(len(hist) + 1) + 0.5
     if plot:
-        plt.hist(lengths, bins=np.max(lengths))
-        plt.yscale("log")
-        plt.xlabel("Size of the cluster")
-        plt.ylabel("Number of clusters")
-        plt.xlim(1, np.max(lengths))
-        plt.title("Histogram of cluster size")
-        plt.show()
+        _plot_cluster_histogram(hist, bin_edges)
     return hist, bin_edges
 
 
-def cluster_barycenters(vortices: np.ndarray, clusters: np.ndarray) -> np.ndarray:
+def _plot_cluster_histogram(hist: np.ndarray, bin_edges: np.ndarray) -> None:
+    """Show the histogram of the cluster sizes.
+
+    Args:
+        hist (np.ndarray): Number of clusters per size.
+        bin_edges (np.ndarray): Edges of the size bins.
+    """
+    import matplotlib.pyplot as plt
+
+    plt.stairs(hist, bin_edges, fill=True)
+    plt.yscale("log")
+    plt.xlabel("Size of the cluster")
+    plt.ylabel("Number of clusters")
+    plt.title("Histogram of cluster size")
+    plt.show()
+
+
+def cluster_barycenters(vortices: np.ndarray, clusters: list) -> np.ndarray:
     """Returns an array of barycenters from a list of clusters
 
     Args:
         vortices (np.ndarray): Vortices array (x, y, l)
-        clusters (np.ndarray): Array of vortex indices [[cluster0], [cluster1], ...]
+        clusters (list): Index arrays of the clusters [cluster0, cluster1, ...]
 
     Returns:
         np.ndarray: The array of barycenters
@@ -957,13 +526,13 @@ def cluster_barycenters(vortices: np.ndarray, clusters: np.ndarray) -> np.ndarra
 
 
 def cluster_radii(
-    vortices: np.ndarray, clusters: np.ndarray, barys: np.ndarray
+    vortices: np.ndarray, clusters: list, barys: np.ndarray
 ) -> np.ndarray:
     """Computes the cluster radius
 
     Args:
         vortices (np.ndarray): Vortices array (x, y, l)
-        clusters (np.ndarray): Array of vortex indices [[cluster0], [cluster1], ...]
+        clusters (list): Index arrays of the clusters [cluster0, cluster1, ...]
         barys (np.ndarray): array of barycenters
 
     Returns:
@@ -1062,41 +631,77 @@ def drag_force(psi: np.ndarray, U: np.ndarray) -> tuple[float, float]:
     return (fx, fy)
 
 
-def cross_correlate(psi: np.ndarray, phi: np.ndarray) -> np.ndarray:
+def _linear_fft_shape(shape: tuple) -> tuple:
+    """FFT shape that holds every lag of a linear correlation, per axis.
+
+    Args:
+        shape (tuple): Shape of the correlated arrays.
+
+    Returns:
+        tuple: The fast FFT length at least 2 n - 1 for each axis length n.
+    """
+    return tuple(fft.next_fast_len(2 * n - 1) for n in shape)
+
+
+def _centered_lags(corr: np.ndarray, shape: tuple) -> np.ndarray:
+    """Lags -(n - 1) to n - 1 per axis of a zero-padded circular correlation.
+
+    Args:
+        corr (np.ndarray): Circular correlation, lag r at index r mod size.
+        shape (tuple): Shape (ny, nx) of the correlated arrays.
+
+    Returns:
+        np.ndarray: shape (2 ny - 1, 2 nx - 1), zero lag at (ny - 1, nx - 1).
+    """
+    rows = np.arange(1 - shape[0], shape[0]) % corr.shape[0]
+    cols = np.arange(1 - shape[1], shape[1]) % corr.shape[1]
+    return corr[np.ix_(rows, cols)]
+
+
+def cross_correlate(psi: np.ndarray, phi: np.ndarray, d: float = 1) -> np.ndarray:
     """Compute the correlation function of two fields.
 
+    C(r) = integral of conj(psi(x)) phi(x + r) d^2x, the linear (zero
+    padded) correlation sampled as d^2 times the sum over pixels.
+
     Args:
-        psi (np.ndarray): First field to correlate.
-        phi (np.ndarray): Second field to correlate.
+        psi (np.ndarray): First field to correlate, shape (ny, nx).
+        phi (np.ndarray): Second field to correlate, same shape.
+        d (float, optional): Pixel size in m. Defaults to 1 (pixel units).
 
     Returns:
-        np.ndarray: The correlation function
+        np.ndarray: The correlation function, shape (2 ny - 1, 2 nx - 1); the
+          lag of index (i, j) is (j - nx + 1, i - ny + 1) * d in (x, y).
+
+    Raises:
+        ValueError: If psi and phi have different shapes.
     """
-    psi = np.pad(psi, (psi.shape[0] // 2, psi.shape[1] // 2), mode="constant")
-    phi = np.pad(phi, (phi.shape[0] // 2, phi.shape[1] // 2), mode="constant")
-    psi_k = pyfftw.interfaces.numpy_fft.fft2(psi, norm="ortho")
-    phi_k = pyfftw.interfaces.numpy_fft.fft2(phi, norm="ortho")
-    corr = np.conj(psi_k) * phi_k
-    corr = pyfftw.interfaces.numpy_fft.ifft2(corr, norm="ortho")
-    corr = np.fft.fftshift(corr)
-    return corr
+    if psi.shape != phi.shape:
+        raise ValueError(f"shapes differ: {psi.shape} and {phi.shape}")
+    shape = _linear_fft_shape(psi.shape)
+    psi_k = fft.fft2(psi, s=shape, workers=FFT_WORKERS)
+    phi_k = fft.fft2(phi, s=shape, workers=FFT_WORKERS)
+    corr = fft.ifft2(np.conj(psi_k) * phi_k, workers=FFT_WORKERS)
+    return d**2 * _centered_lags(corr, psi.shape)
 
 
-def auto_correlate(psi: np.ndarray) -> np.ndarray:
+def auto_correlate(psi: np.ndarray, d: float = 1) -> np.ndarray:
     """Compute the auto-correlation function of a field.
 
+    C(r) = integral of conj(psi(x)) psi(x + r) d^2x, as cross_correlate(psi,
+    psi, d).
+
     Args:
-        psi (np.ndarray): Field to correlate.
+        psi (np.ndarray): Field to correlate, shape (ny, nx).
+        d (float, optional): Pixel size in m. Defaults to 1 (pixel units).
 
     Returns:
-        np.ndarray: The auto-correlation function
+        np.ndarray: The auto-correlation function, shape (2 ny - 1, 2 nx - 1),
+          zero lag at (ny - 1, nx - 1).
     """
-    psi = np.pad(psi, (psi.shape[0] // 2, psi.shape[1] // 2), mode="constant")
-    psi_k = pyfftw.interfaces.numpy_fft.fft2(psi, norm="ortho")
-    corr = psi_k.real * psi_k.real + psi_k.imag * psi_k.imag
-    corr = pyfftw.interfaces.numpy_fft.ifft2(corr, norm="ortho")
-    corr = np.fft.fftshift(corr)
-    return corr
+    psi_k = fft.fft2(psi, s=_linear_fft_shape(psi.shape), workers=FFT_WORKERS)
+    corr = fft.ifft2(np.abs(psi_k) ** 2, workers=FFT_WORKERS)
+    return d**2 * _centered_lags(corr, psi.shape)
 
 
 def bessel_reduce(
@@ -1106,56 +711,39 @@ def bessel_reduce(
 ) -> np.ndarray:
     """Do a bessel function reduction on the correlation function.
 
+    E(k) = k / (2 pi) * integral of C(r) J0(k r) d^2r, the azimuthal average
+    of the 2D Fourier transform of C, times k.
+
     Args:
-        k (np.ndarray): wavenumbers values k.
-        corr (np.ndarray): Correlation function.
+        k (np.ndarray): wavenumbers values k, in rad/m.
+        corr (np.ndarray): Correlation function, zero lag at index
+          (shape[0] // 2, shape[1] // 2), as from auto_correlate.
         d (float): pixel size in m.
 
     Returns:
         np.ndarray: The reduced correlation function as a function of k.
     """
-    xp = np.linspace(-corr.shape[1] / 2, corr.shape[1] / 2, corr.shape[1]) * d
-    yp = np.linspace(-corr.shape[0] / 2, corr.shape[0] / 2, corr.shape[0]) * d
-    X, Y = np.meshgrid(xp, yp)
-    R = np.sqrt(X**2 + Y**2)
-
-    out = np.zeros_like(k)
-    for i in range(k.size):
-        print(rf"Summing bessel: {i/k.size * 100 :.0f} %", end="\r")
-        sum_bessel = np.sum(corr * special.j0(k[i] * R))
-        out[i] = np.real(sum_bessel) * d**2 * k[i] / (2 * np.pi)
+    yp = (np.arange(corr.shape[0]) - corr.shape[0] // 2) * d
+    xp = (np.arange(corr.shape[1]) - corr.shape[1] // 2) * d
+    R = np.hypot(xp[None, :], yp[:, None])
+    out = np.zeros(np.shape(k), dtype=np.float64)
+    for i, ki in enumerate(k):
+        sum_bessel = np.sum(corr * special.j0(ki * R))
+        out[i] = np.real(sum_bessel) * d**2 * ki / (2 * np.pi)
     return out
 
 
-def bessel_reduce_cp(
-    k: np.ndarray,
-    corr: np.ndarray,
-    d: float,
-) -> np.ndarray:
-    """Do a bessel function reduction on the correlation function.
+def _velocity_correlation(u: np.ndarray, d: float) -> np.ndarray:
+    """Mean of the auto-correlations of the two velocity components.
 
     Args:
-        k (np.ndarray): wavenumbers values k.
-        corr (np.ndarray): Correlation function.
-        d (float): pixel size in m.
+        u (np.ndarray): Velocity field [vx, vy].
+        d (float): Pixel size in m.
 
     Returns:
-        np.ndarray: The reduced correlation function as a function of k.
+        np.ndarray: 0.5 * (C_vx + C_vy), as from auto_correlate.
     """
-    k = cp.asarray(k)
-    corr = cp.asarray(corr)
-    xp = cp.linspace(-corr.shape[1] / 2, corr.shape[1] / 2, corr.shape[1]) * d
-    yp = cp.linspace(-corr.shape[0] / 2, corr.shape[0] / 2, corr.shape[0]) * d
-    X, Y = cp.meshgrid(xp, yp)
-    R = cp.sqrt(X**2 + Y**2)
-
-    out = cp.zeros_like(k)
-    for i in range(k.size):
-        print(rf"Summing bessel: {i/k.size * 100 :.0f} %", end="\r")
-        sum_bessel = cp.sum(corr * cupyx.scipy.special.j0(k[i] * R))
-        out[i] = cp.real(sum_bessel) * d**2 * k[i] / (2 * cp.pi)
-    out = out.get()
-    return out
+    return 0.5 * (auto_correlate(u[0], d) + auto_correlate(u[1], d))
 
 
 def kinetic_spectrum(k: np.ndarray, phase: np.ndarray, d: float) -> np.ndarray:
@@ -1163,21 +751,17 @@ def kinetic_spectrum(k: np.ndarray, phase: np.ndarray, d: float) -> np.ndarray:
 
     Args:
         k (np.ndarray): Wavenumber array.
-        psi (np.ndarray): Wavefunction to compute the spectrum.
+        phase (np.ndarray): Phase of the field.
         d (float): Pixel size in m.
 
     Returns:
         np.ndarray: the kinetic energy spectrum.
     """
-    vx, vy = velocity(phase, d)
-    corrx = auto_correlate(vx)
-    corry = auto_correlate(vy)
-    corr = 0.5 * (corrx + corry)
-    return bessel_reduce(k, corr, d)
+    return bessel_reduce(k, _velocity_correlation(velocity(phase, d), d), d)
 
 
 def comp_incomp_spectrum(
-    k: np.ndarray, psi: np.ndarray, d: float, cp: bool = False
+    k: np.ndarray, psi: np.ndarray, d: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute the energy spectrum.
 
@@ -1190,52 +774,33 @@ def comp_incomp_spectrum(
         d (float): Pixel size in m.
 
     Returns:
-        np.ndarray: the compressible and incompressible energy spectrum.
+        np.ndarray: the incompressible and compressible energy spectrum.
     """
     _, u_i, u_c = helmholtz_decomp(psi, plot=False, dx=d)
-    corrx_i = auto_correlate(u_i[0])
-    corry_i = auto_correlate(u_i[1])
-    corr_i = 0.5 * (corrx_i + corry_i)
-    if cp:
-        incomp = bessel_reduce_cp(k, corr_i, d)
-    else:
-        incomp = bessel_reduce(k, corr_i, d)
-    corrx_c = auto_correlate(u_c[0])
-    corry_c = auto_correlate(u_c[1])
-    corr_c = 0.5 * (corrx_c + corry_c)
-    if cp:
-        comp = bessel_reduce_cp(k, corr_c, d)
-    else:
-        comp = bessel_reduce(k, corr_c, d)
+    incomp = bessel_reduce(k, _velocity_correlation(u_i, d), d)
+    comp = bessel_reduce(k, _velocity_correlation(u_c, d), d)
     return incomp, comp
 
 
-def corr_reduce(
-    k: np.ndarray, r: np.ndarray, u: np.ndarray, d: float, cp: bool = False
-) -> np.ndarray:
-    """Compute the incompressible correlation spectrum.
+def corr_reduce(k: np.ndarray, r: np.ndarray, u: np.ndarray, d: float) -> np.ndarray:
+    """Compute the correlation spectrum of a velocity field.
 
-    Compute the incompressible correlation spectrum of a field
-    using a bessel reduce.
+    Compute the correlation spectrum of a velocity field using a bessel
+    reduce, normalised to its value at r[0].
 
     Args:
         k (np.ndarray): Wavenumber array.
-        psi (np.ndarray): Wavefunction to compute the spectrum.
+        r (np.ndarray): Distances, same size as k.
+        u (np.ndarray): Velocity field [vx, vy].
         d (float): Pixel size in m.
 
     Returns:
-        np.ndarray: the incompressible correlation spectrum.
+        np.ndarray: the correlation spectrum.
     """
-    corrx_i = auto_correlate(u[0])
-    corry_i = auto_correlate(u[1])
-    corr_i = 0.5 * (corrx_i + corry_i)
-    if cp:
-        incomp = bessel_reduce_cp(k, corr_i, d)
-    else:
-        incomp = bessel_reduce(k, corr_i, d)
+    spectrum = bessel_reduce(k, _velocity_correlation(u, d), d)
     out = np.zeros_like(k)
     for i in range(k.size):
-        out[i] = np.real(np.sum(incomp * special.j0(k[i] * r)))
+        out[i] = np.real(np.sum(spectrum * special.j0(k[i] * r)))
     out = out / out[0]
     return out
 
@@ -1246,9 +811,22 @@ def corr_spectra(
     psi: np.ndarray,
     d: float,
     debug: bool = False,
-    cp: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the incompressible and compressible correlation spectra.
+
+    Args:
+        k (np.ndarray): Wavenumber array.
+        r (np.ndarray): Distances, same size as k.
+        psi (np.ndarray): Wavefunction to compute the spectra.
+        d (float): Pixel size in m.
+        debug (bool, optional): Plot the Helmholtz decomposition. Defaults to
+          False.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: the incompressible and compressible
+          correlation spectra, as from corr_reduce.
+    """
     _, u_i, u_c = helmholtz_decomp(psi, plot=debug, dx=d)
-    g_i = corr_reduce(k, r, u_i, d, cp=cp)
-    g_c = corr_reduce(k, r, u_c, d, cp=cp)
+    g_i = corr_reduce(k, r, u_i, d)
+    g_c = corr_reduce(k, r, u_c, d)
     return g_i, g_c

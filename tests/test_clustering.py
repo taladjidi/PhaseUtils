@@ -5,7 +5,13 @@ import math
 import numpy as np
 import pytest
 
-from PhaseUtils.velocity import ck, cluster_vortices
+from PhaseUtils.velocity import (
+    ck,
+    cluster_barycenters,
+    cluster_histogram,
+    cluster_radii,
+    cluster_vortices,
+)
 
 N_VORTICES = 80
 N_SEEDS = 50
@@ -164,3 +170,42 @@ def test_ck_refuses_too_many_neighbours():
     vortices = np.ones((3, 3), dtype=np.float32)
     with pytest.raises(ValueError):
         ck(vortices, 3)
+
+
+def test_equal_size_clusters_through_barycenters():
+    vortices = np.array(
+        [[0, 0, 1], [1, 0, 1], [100, 100, -1], [101, 100, -1]], dtype=np.float64
+    )
+    dipoles, clusters, links = cluster_vortices(vortices)
+    assert len(dipoles) == 0
+    assert [c.tolist() for c in sorted(clusters, key=min)] == [[0, 1], [2, 3]]
+    assert links.tolist() == [[0, 1], [2, 3]]
+    order = sorted(clusters, key=min)
+    barys = cluster_barycenters(vortices, order)
+    assert barys.tolist() == [[0.5, 0.0], [100.5, 100.0]]
+    assert cluster_radii(vortices, order, barys).tolist() == [0.5, 0.5]
+    hist, edges = cluster_histogram(clusters)
+    assert hist.tolist() == [0, 2]
+    assert edges.tolist() == [0.5, 1.5, 2.5]
+
+
+def test_one_cluster_through_barycenters():
+    vortices = np.array([[x, 0, 1] for x in range(4)], dtype=np.float64)
+    _, clusters, _ = cluster_vortices(vortices)
+    assert [c.tolist() for c in clusters] == [[0, 1, 2, 3]]
+    barys = cluster_barycenters(vortices, clusters)
+    assert barys.tolist() == [[1.5, 0.0]]
+    # mean distance to the barycenter: (1.5 + 0.5 + 0.5 + 1.5) / 4
+    assert cluster_radii(vortices, clusters, barys).tolist() == [1.0]
+    assert cluster_histogram(clusters)[0].tolist() == [0, 0, 0, 1]
+
+
+def test_no_vortex():
+    vortices = np.empty((0, 3), dtype=np.float64)
+    dipoles, clusters, links = cluster_vortices(vortices)
+    assert dipoles.shape == links.shape == (0, 2)
+    assert clusters == []
+    hist, edges = cluster_histogram(clusters)
+    assert hist.size == 0
+    assert edges.tolist() == [0.5]
+    assert cluster_barycenters(vortices, clusters).shape == (0, 2)
