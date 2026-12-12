@@ -38,6 +38,10 @@ ROUND_OFF_MLX = 2.4e-7
 # Unequal steps along x (columns) and y (rows), so a swap shows.
 ANISOTROPIC = (0.5, 0.25)
 LINEAR_GRID = 64
+# Field scales for vortex placement: a plaquette's corners there (~1e-12 * 2e-6 and
+# ~1e18 * 2e-6) make the quadratic's fourth-order products underflow or overflow
+# float32 (Metal) without normalisation; double backends pass either way.
+FIELD_SCALES = (1e-12, 1e18)
 # A batch of two by two planes of noise, odd sides.
 STACK = (2, 2, 37, 53)
 
@@ -188,6 +192,21 @@ def test_a_linear_vortex_is_placed_to_round_off(dtype, backend):
         rtol=0,
         atol=round_off(dtype, backend, extent) * SPACING,
     )
+
+
+@pytest.mark.parametrize("dtype", WIDTHS)
+def test_vortex_placement_is_independent_of_the_field_scale(dtype, backend):
+    """The linear vortex field times each FIELD_SCALES is placed as at scale 1."""
+    xx, yy, origin = centred_grid(LINEAR_GRID, SPACING)
+    x0, y0 = OFF_GRID[0] * SPACING, OFF_GRID[1] * SPACING
+    base = (xx - x0) + 1j * (yy - y0)
+    ref = on_grid(backend, base.astype(dtype), SPACING, origin, floor=0)
+    atol = round_off(dtype, backend, LINEAR_GRID / 2) * SPACING
+    for scale in FIELD_SCALES:
+        got = on_grid(backend, (base * scale).astype(dtype), SPACING, origin, floor=0)
+        assert got.charges.tolist() == [1]
+        np.testing.assert_allclose(got.positions, ref.positions, rtol=0, atol=1e-4 * SPACING)
+        np.testing.assert_allclose(got.positions[0], (x0, y0), rtol=0, atol=atol)
 
 
 def test_unequal_steps_place_x_on_columns_and_y_on_rows(backend):

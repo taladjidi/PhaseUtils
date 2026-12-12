@@ -21,6 +21,7 @@ from test_contrast import (
 
 from PhaseUtils import contrast
 from PhaseUtils.kernels import Backend
+from PhaseUtils.kernels.contrast import real_frame_cpu
 from PhaseUtils.live import Live, Ring, Stage
 from PhaseUtils.velocity import velocity
 from PhaseUtils.vortices import classify_vortices, detect_vortices
@@ -154,3 +155,171 @@ def test_live_08301817_frame_0(backend):
     finally:
         live.close()
     assert _overlap(field, stored) >= OVERLAP_08301817
+
+
+def _ring_of(frame: np.ndarray) -> np.ndarray:
+    """A (SLOTS, rows, cols) padded ring, every slot the intensity frame in COUNTS."""
+    rows, cols = frame.shape
+    memory = np.zeros((SLOTS, rows, cols + ROW_PADDING), dtype=np.uint16)
+    buffer = memory[..., :cols]
+    buffer[:] = np.round(COUNTS * frame).astype(np.uint16)
+    return buffer
+
+
+def _carrier_wave() -> np.ndarray:
+    """exp(-i k_c.r) on SHAPE, k_c the carrier of _interferogram."""
+    rows, cols = SHAPE
+    y, x = np.mgrid[:rows, :cols].astype(np.float64)
+    return np.exp(-2j * np.pi * ((cols // 4) * x / cols + (rows // 4) * y / rows))
+
+
+def _interferogram_of(field: np.ndarray) -> np.ndarray:
+    """|exp(-i k_c.r) + field|^2 on SHAPE."""
+    return np.abs(_carrier_wave() + field) ** 2
+
+
+def _vortex_factor(x0: float, y0: float, charge: int) -> np.ndarray:
+    """(x - x0) + i charge (y - y0) on SHAPE, in pixels."""
+    rows, cols = SHAPE
+    y, x = np.mgrid[:rows, :cols].astype(np.float64)
+    return (x - x0) + 1j * charge * (y - y0)
+
+
+def _enveloped(factor: np.ndarray) -> np.ndarray:
+    """factor under a Gaussian envelope of ENVELOPE pixels, peaking at AMPLITUDE."""
+    rows, cols = SHAPE
+    y, x = np.mgrid[:rows, :cols].astype(np.float64)
+    r2 = (x - cols / 2) ** 2 + (y - rows / 2) ** 2
+    field = factor * np.exp(-r2 / (2 * ENVELOPE**2))
+    return AMPLITUDE * field / np.abs(field).max()
+
+
+# Gaussian envelope's 1/sqrt(e) radius (pixels), wide against the vortex core.
+ENVELOPE = 60.0
+# the planted fields' peak amplitude, in units of the reference arm's
+AMPLITUDE = 0.5
+# probe tilt of the plane wave, in bins of the frame's spectrum, along x
+TILT_BINS = 3
+# border dropped around the velocity's interior mean (cells)
+BORDER = 4
+# the tilt's relative tolerance
+TILT_TOLERANCE = 0.01
+# a planted dipole's separation (pixels)
+DIPOLE_SEPARATION = 20
+
+
+def test_live_ignores_a_slot_the_camera_overwrites(backend):
+    buffer = _ring_buffer()
+    untouched = np.array(buffer)
+    options = {"smoothing": 4 * PITCH, "floor": 0.1}
+    live = _live(backend, buffer, **options)
+    fresh = _live(backend, untouched, **options)
+    try:
+        out = live(0, Stage.CLUSTERS)
+        buffer[0] = 0
+        expected = fresh(0, Stage.CLUSTERS)
+    finally:
+        live.close()
+        fresh.close()
+    for name in ("field", "phase", "velocity"):
+        np.testing.assert_array_equal(
+            host(getattr(out, name)), host(getattr(expected, name))
+        )
+    np.testing.assert_array_equal(
+        host(out.vortices.positions), host(expected.vortices.positions)
+    )
+
+
+def test_uploads_refuse_an_unprocessed_buffer(backend):
+    if backend != "cupy":
+        pytest.skip("CUDA uploads only")
+    live = _live(backend, _ring_buffer())
+    try:
+        first = live.load(0)
+        live.load(1)
+        with pytest.raises(RuntimeError, match="buffer 0"):
+            live.load(2)
+        live.process(first)
+        live.load(2)
+    finally:
+        live.close()
+
+
+def test_live_rejects_a_reference_of_the_wrong_shape():
+    with pytest.raises(ValueError, match="reference"):
+        _live("numpy", _ring_buffer(), reference=np.ones((8, 8), np.float32))
+
+
+def test_real_frame_cpu_rejects_an_inverse_of_the_wrong_shape():
+    frame = np.zeros((16, 16), dtype=np.uint16)
+    with pytest.raises(ValueError, match="inverse"):
+        real_frame_cpu(frame, np.ones((8, 8), np.float32))
+
+
+def test_reference_amplitude_ignores_negative_and_nan(backend):
+    intensity = np.full((8, 8), 4.0, dtype=np.float32)
+    intensity[1, 2] = -3.0
+    intensity[5, 6] = np.nan
+    out = host(contrast.reference_amplitude(on_backend(backend, intensity)))
+    assert out[1, 2] == 1 and out[5, 6] == 1
+    assert np.isfinite(out).all()
+    mask = np.ones((8, 8), dtype=bool)
+    mask[1, 2] = mask[5, 6] = False
+    np.testing.assert_array_equal(out[mask], 2.0)
+
+
+def test_live_velocity_of_a_plane_wave(backend):
+    rows, cols = SHAPE
+    q = 2 * np.pi * TILT_BINS / cols
+    x = np.arange(cols)
+    probe = np.exp(1j * q * x)[None, :] * np.ones((rows, 1))
+    buffer = _ring_of(_interferogram_of(probe))
+    live = _live(backend, buffer)
+    try:
+        velocity_ = host(live(0, Stage.VELOCITY).velocity)
+    finally:
+        live.close()
+    inner = velocity_[:, BORDER:-BORDER, BORDER:-BORDER]
+    # rad per unit of pitch, as the field's spacing is 2 pitch
+    expected = q / PITCH
+    assert abs(inner[0].mean() - expected) < TILT_TOLERANCE * expected
+    assert abs(inner[1].mean()) < TILT_TOLERANCE * expected
+
+
+def test_live_finds_a_planted_vortex(backend):
+    x0, y0 = 190.37, 131.62
+    field = _enveloped(_vortex_factor(x0, y0, +1))
+    live = _live(
+        backend,
+        _ring_of(_interferogram_of(field)),
+        smoothing=4 * PITCH,
+        floor=0.0,
+    )
+    try:
+        found = live(0, Stage.VORTICES).vortices
+    finally:
+        live.close()
+    positions = host(found.positions)
+    assert len(positions) == 1
+    assert host(found.charges)[0] == 1
+    np.testing.assert_allclose(positions[0], np.array([x0, y0]) * PITCH, atol=PITCH)
+
+
+def test_live_pairs_a_planted_dipole(backend):
+    cols = SHAPE[1]
+    xa, xb = (cols - DIPOLE_SEPARATION) / 2 + 0.4, (cols + DIPOLE_SEPARATION) / 2 + 0.4
+    y0 = SHAPE[0] / 2 + 0.3
+    field = _enveloped(_vortex_factor(xa, y0, +1) * _vortex_factor(xb, y0, -1))
+    live = _live(
+        backend,
+        _ring_of(_interferogram_of(field)),
+        smoothing=4 * PITCH,
+        floor=0.0,
+    )
+    try:
+        out = live(0, Stage.CLUSTERS)
+    finally:
+        live.close()
+    assert sorted(host(out.vortices.charges)) == [-1, 1]
+    assert len(host(out.clusters.dipoles)) == 1
+    assert len(host(out.clusters.members)) == 0

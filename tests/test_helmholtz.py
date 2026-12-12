@@ -1,6 +1,7 @@
 """Tests of helmholtz_decomp against closed forms: plane wave, gradient flow, vortex."""
 
 import numpy as np
+import pytest
 from velocity_backends import host, on
 
 from PhaseUtils import velocity
@@ -110,3 +111,12 @@ def test_vortex_is_incompressible(backend):
         kept[[0, -1], :] = kept[:, [0, -1]] = False
         error = np.abs(host(v_inc) - exact)[:, kept].max()
         assert error < VORTEX_INC_TOLERANCE * np.abs(exact).max()
+
+
+def test_helmholtz_plot_smoke():
+    plt = pytest.importorskip("matplotlib.pyplot")
+    plt.switch_backend("Agg")
+    x = np.arange(GRID)[None, :] * np.ones((GRID, 1))
+    field = np.exp(1j * 0.3 * x)
+    velocity.helmholtz_decomp(field, plot=True)
+    plt.close("all")

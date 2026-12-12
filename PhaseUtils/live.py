@@ -118,6 +118,17 @@ class Frame(NamedTuple):
     clusters: Any = None
 
 
+def evaluate(value) -> None:
+    """Evaluate every MLX array of value, an array, None or nested tuples."""
+    import mlx.core as mx
+
+    if isinstance(value, mx.array):
+        mx.eval(value)
+    elif isinstance(value, tuple):
+        for item in value:
+            evaluate(item)
+
+
 class Live:
     """Frame -> field -> phase -> velocity, vortices and clusters, per slot.
 
@@ -148,7 +159,8 @@ class Live:
             reference (Any): The reference arm's amplitude A_ref (Ny, Nx)
                 (contrast.reference_amplitude), dividing every frame, or None.
             pitch (float): The camera's pixel pitch: field cells are 2 pitch.
-            smoothing (float): detect_vortices' smoothing, in units of pitch.
+            smoothing (float): detect_vortices' smoothing, in the unit of pitch
+                (m for pitch in m).
             floor (float): detect_vortices' floor.
         """
         self.ring = ring
@@ -162,6 +174,11 @@ class Live:
         self.inverse = None
         if reference is not None:
             amplitude = kernels_of(kernels.backend(reference)[0]).to_host(reference)
+            if amplitude.shape != (ring.rows, ring.cols):
+                raise ValueError(
+                    f"reference of shape {amplitude.shape} for frames of "
+                    f"shape {(ring.rows, ring.cols)}"
+                )
             inverse = (1 / amplitude).astype(np.float32)
             self.inverse = self.dev.from_host(np.ascontiguousarray(inverse))
         self.uploads = None
@@ -184,7 +201,8 @@ class Live:
     def process(
         self, frame, stage: Stage = Stage.PHASE, wavevector: bool = False
     ) -> Frame:
-        """Return frame's results up to stage.
+        """Return frame's results up to stage, computed (on Metal, MLX is lazy
+        and the frame aliases a ring slot the camera may overwrite).
 
         Args:
             frame (Any): A frame of load.
@@ -194,6 +212,13 @@ class Live:
         Returns:
             Frame: The results, None past stage.
         """
+        results = self.compute(frame, stage, wavevector)
+        if self.backend is Backend.METAL:
+            evaluate(results)
+        return results
+
+    def compute(self, frame, stage: Stage, wavevector: bool) -> Frame:
+        """Return frame's results up to stage, possibly not yet evaluated."""
         if self.uploads is not None:
             self.uploads.wait(frame)
         real = kernels.real_frame(frame, self.inverse)
@@ -258,6 +283,7 @@ class Uploads:
         self.read = [cp.cuda.Event() for _ in range(UPLOAD_BUFFERS)]
         for event in self.read:
             event.record()
+        self.pending = [False] * UPLOAD_BUFFERS
         self.next = 0
 
     def load(self, slot: int):
@@ -266,6 +292,12 @@ class Uploads:
             raise IndexError(f"slot {slot} of a {self.ring.slots}-slot ring")
         else:
             i = self.next
+            if self.pending[i]:
+                raise RuntimeError(
+                    f"upload buffer {i} holds a frame not processed yet: "
+                    "process the previously loaded frame first"
+                )
+            self.pending[i] = True
             self.next = (i + 1) % UPLOAD_BUFFERS
             self.stream.wait_event(self.read[i])
             row_bytes = self.ring.cols * PIXEL.itemsize
@@ -297,6 +329,7 @@ class Uploads:
         i = self.index(frame)
         if i is not None:
             self.read[i].record(self.cp.cuda.get_current_stream())
+            self.pending[i] = False
 
     def close(self) -> None:
         """Wait for the uploads and unregister the ring."""

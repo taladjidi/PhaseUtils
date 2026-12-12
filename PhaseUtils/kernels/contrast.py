@@ -160,6 +160,10 @@ def real_frame_cpu(frame: np.ndarray, inverse: np.ndarray | None) -> np.ndarray:
     if stack.strides[-1] != stack.itemsize or min(stack.strides) < 0:
         stack = np.ascontiguousarray(stack)
     if inverse is not None:
+        if inverse.shape != (rows, cols):
+            raise ValueError(
+                f"inverse of shape {inverse.shape} for frames {rows}x{cols}"
+            )
         inverse = np.ascontiguousarray(inverse, dtype=np.float32)
     out = np.empty(frame.shape, dtype=np.float32)
     status = native("real_frame_u16", POINTER, *(SIZE,) * 5, POINTER, POINTER)(

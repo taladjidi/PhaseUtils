@@ -495,20 +495,32 @@ def _velocity_correlation(u, d: float):
     return 0.5 * (auto_correlate(u[0], d) + auto_correlate(u[1], d))
 
 
-def kinetic_spectrum(k, phase, d: float):
+def kinetic_spectrum(k, psi, d: float):
     """Compute the kinetic energy spectrum of a field using a bessel reduce.
 
-    The velocity is not weighted by the density.
+    The velocity is weighted by the amplitude, sqrt(rho) v = |psi| grad(phase),
+    as in helmholtz_decomp: E(k) is the bessel_reduce of 0.5 (C_vx + C_vy), the
+    mean auto-correlation of its two components. See Bradley & Anderson,
+    Phys. Rev. X 2, 041001 (2012), https://arxiv.org/abs/1204.1103.
 
     Args:
         k (Any): Wavenumber array.
-        phase (Any): Phase of the field, or the field (as velocity()).
+        psi (Any): Complex field (numpy, cupy or MLX); cast to complex64.
         d (float): Pixel size in m.
 
     Returns:
         Any: the kinetic energy spectrum.
+
+    Raises:
+        TypeError: If psi is real: the density weights the velocity.
     """
-    return bessel_reduce(k, _velocity_correlation(velocity(phase, d), d), d)
+    dev, psi = _backend(psi)
+    if not flow.is_complex(psi):
+        raise TypeError(
+            "kinetic_spectrum needs the complex field: the density weights the velocity"
+        )
+    velo = flow.gradient(dev.cast(psi, np.complex64), d, weighted=True)
+    return bessel_reduce(k, _velocity_correlation(velo, d), d)
 
 
 def comp_incomp_spectrum(k, psi, d: float) -> tuple:

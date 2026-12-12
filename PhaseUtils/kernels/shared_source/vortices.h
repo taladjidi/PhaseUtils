@@ -184,7 +184,9 @@ DEVICE void vortex_root(REAL u, REAL z0r, REAL z0i, REAL Br, REAL Bi, REAL Cr,
 // (column, row). P = z0 + B u and Q = C + D u are parallel where a u^2 + b u
 // + k = 0; of its roots q / a and k / q (the stable pair), the one nearest
 // the plaquette, clipped to it, with v = -Re(P Q*) / |Q|^2; with neither
-// finite, the centre. A far half that wraps to the
+// finite, the centre. The corners are divided by their largest component
+// first (the zero is scale invariant; b * b and a * k would over/underflow).
+// A far half that wraps to the
 // first row or column is placed there. grid: origin x, y, then spacing dx,
 // dy; size: rows, cols.
 DEVICE void vortex_place(int i, GLOBAL const int *order, GLOBAL const int *found,
@@ -197,6 +199,12 @@ DEVICE void vortex_place(int i, GLOBAL const int *order, GLOBAL const int *found
     GLOBAL const float *z = corners + VORTEX_CORNER_REALS * slot;
     REAL z0r = z[0], z0i = z[1], z1r = z[2], z1i = z[3];
     REAL z2r = z[4], z2i = z[5], z3r = z[6], z3i = z[7];
+    REAL s = fmax(fmax(fmax(fabs(z0r), fabs(z0i)), fmax(fabs(z1r), fabs(z1i))),
+                  fmax(fmax(fabs(z2r), fabs(z2i)), fmax(fabs(z3r), fabs(z3i))));
+    if (s > 0 && s < (REAL)REAL_INF) {
+        z0r /= s; z0i /= s; z1r /= s; z1i /= s;
+        z2r /= s; z2i /= s; z3r /= s; z3i /= s;
+    }
     REAL Br = z1r - z0r, Bi = z1i - z0i, Cr = z3r - z0r, Ci = z3i - z0i;
     REAL Dr = ((z2r - z1r) - z3r) + z0r, Di = ((z2i - z1i) - z3i) + z0i;
     REAL a = Bi * Dr - Br * Di;

@@ -208,9 +208,18 @@ void keep_root(const Bilinear &f, double u, Zero &best) {
 // -Re(P Q*) / |Q|^2; with neither finite, the centre.
 template <class R>
 Zero bilinear_zero(const R *z) {
-    Bilinear f{z[0], z[1], double(z[2]) - z[0], double(z[3]) - z[1],
-               double(z[6]) - z[0], double(z[7]) - z[1],
-               ((double(z[4]) - z[2]) - z[6]) + z[0], ((double(z[5]) - z[3]) - z[7]) + z[1]};
+    // Divided by the largest component: the zero is scale invariant, and
+    // b * b, a * k would over/underflow.
+    double w[8], s = 0.0;
+    for (int n = 0; n < 8; ++n) {
+        w[n] = z[n];
+        s = std::fmax(s, std::fabs(w[n]));
+    }
+    if (s > 0.0 && std::isfinite(s)) {
+        for (double &c : w) c /= s;
+    }
+    Bilinear f{w[0], w[1], w[2] - w[0], w[3] - w[1], w[6] - w[0], w[7] - w[1],
+               ((w[4] - w[2]) - w[6]) + w[0], ((w[5] - w[3]) - w[7]) + w[1]};
     double a = f.Bi * f.Dr - f.Br * f.Di;
     double b = (f.z0i * f.Dr - f.z0r * f.Di) + (f.Bi * f.Cr - f.Br * f.Ci);
     double k = f.z0i * f.Cr - f.z0r * f.Ci;

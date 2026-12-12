@@ -592,7 +592,8 @@ def reference_amplitude(intensity, floor: float = REFERENCE_FLOOR) -> Any:
     """Return the reference arm's amplitude A_ref, by which a frame is divided.
 
     A_ref = sqrt(intensity), set to 1 where it is at most floor times its
-    maximum (the owner's convention: compute_phase of Superfluidity
+    maximum. Intensities below 0 or NaN count as 0: A_ref is 1 there and the
+    maximum ignores them (the owner's convention: compute_phase of Superfluidity
     super_git/scan_k_tur_setup.py).
 
     Args:
@@ -605,7 +606,9 @@ def reference_amplitude(intensity, floor: float = REFERENCE_FLOOR) -> Any:
     """
     intensity = _array(intensity)
     dev = kernels_of(backend_of(intensity))
-    amplitude = dev.xp.sqrt(dev.cast(intensity, np.float32))
+    intensity = dev.cast(intensity, np.float32)
+    bad = dev.xp.isnan(intensity) | (intensity < 0)
+    amplitude = dev.xp.sqrt(dev.xp.where(bad, 0, intensity))
     return dev.xp.where(
         amplitude <= floor * dev.xp.max(amplitude), 1, amplitude
     ).astype(amplitude.dtype)

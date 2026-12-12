@@ -24,7 +24,7 @@ uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/Quantum-Optics-LK
 
 ### GPU computing
 
-The GPU (`cupy`, `*_cp`) functions were removed. Native kernels will bring GPU support back.
+Native CUDA (`cupy`, extra `cuda`) and Metal (MLX, extra `metal`) kernels run the array functions where the arrays are.
 
 ## `contrast.py`
 

@@ -96,19 +96,9 @@ def where(values, backend: Backend) -> str:
 
 
 def timed_later(backend: Backend, function, inputs: tuple, repeats: int):
-    """Time function(*inputs); on a TypeError, on host copies of the inputs."""
-    try:
-        ms, out = median_ms(backend, functools.partial(function, *inputs), repeats)
-        return ms, out, where(out, backend)
-    except TypeError:
-        run = functools.partial(on_host, kernels_of(backend), function, inputs)
-        ms, out = median_ms(backend, run, repeats)
-        return ms, out, "host (not ported here)"
-
-
-def on_host(dev, function, inputs: tuple):
-    """function of host copies of inputs."""
-    return function(*[dev.to_host(a) if find_backend(a) else a for a in inputs])
+    """Time function(*inputs): (ms, output, where the output is)."""
+    ms, out = median_ms(backend, functools.partial(function, *inputs), repeats)
+    return ms, out, where(out, backend)
 
 
 def process(live: Live, stage: Stage, wavevector: bool = False):

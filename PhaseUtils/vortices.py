@@ -206,7 +206,8 @@ def classify_vortices(positions: ArrayLike, charges: ArrayLike) -> VortexCluster
     opposite-sign ones, the lowest indices pair first; a same-sign pair as
     far apart as one of them is from an opposite-sign vortex is not linked.
     It runs where the positions are: libphaseutils_cpu for numpy (or a
-    list), the GPU for cupy and MLX, which return their own arrays.
+    list); for cupy and MLX, which return their own arrays, the first rule's
+    rounds run on the device (CUDA, Metal) and the second rule on the host CPU.
 
     Args:
         positions (ArrayLike): ``(n, 2)`` positions, as ``Vortices.positions``
