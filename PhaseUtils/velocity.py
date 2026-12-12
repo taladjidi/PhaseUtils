@@ -120,7 +120,8 @@ if CUPY_AVAILABLE:
             dx (float, optional): pixel size in m. Defaults to 1.
 
         Returns:
-            cp.ndarray: the velocity field [vx, vy]
+            cp.ndarray: the velocity field [vx, vy], in rad per unit of dx
+            (rad/m for dx in m)
         """
         rho = field.real * field.real + field.imag * field.imag
         # prepare K matrix
@@ -132,7 +133,7 @@ if CUPY_AVAILABLE:
         velo = cp.fft.ifft2(1j * K * cp.fft.fft2(field))
         velo[0, :, :] = cp.imag(cp.conj(field) * velo[0, :, :]) / rho
         velo[1, :, :] = cp.imag(cp.conj(field) * velo[1, :, :]) / rho
-        velo[cp.isnan(velo)] = 0
+        velo[~cp.isfinite(velo)] = 0
         velo = velo.astype(np.float32)
         return velo
 
@@ -147,8 +148,9 @@ if CUPY_AVAILABLE:
             dx (float, optional): Spatial sampling size in m. Defaults to 1.
             regularize (bool, optional): Whether to multiply speed by the amplitude or not.
         Returns:
-            tuple: (velo, v_incc, v_comp) a tuple containing the velocity field,
-            the incompressible velocity and compressible velocity.
+            tuple: (velo, v_inc, v_comp) a tuple containing the velocity field,
+            the incompressible velocity and compressible velocity, in rad per
+            unit of dx (rad/m for dx in m).
         """
         sy, sx = field.shape
         # meshgrid in k space
@@ -156,9 +158,9 @@ if CUPY_AVAILABLE:
         ky = 2 * np.pi * cp.fft.fftfreq(sy, d=dx)
         K = cp.array(cp.meshgrid(kx, ky))
         if regularize:
-            velo = cp.abs(field) * velocity_fft_cp(field)
+            velo = cp.abs(field) * velocity_fft_cp(field, dx)
         else:
-            velo = velocity_fft_cp(field)
+            velo = velocity_fft_cp(field, dx)
         v_tot = cp.hypot(velo[0], velo[1])
         V_k = cp.fft.rfft2(velo)
         # Helmohltz decomposition fot the compressible part
@@ -632,8 +634,9 @@ def helmholtz_decomp(field: np.ndarray, plot=False, dx: float = 1) -> tuple:
         plot (bool, optional): Final plots. Defaults to True.
         dx (float, optional): Spatial sampling size in m. Defaults to 1.
     Returns:
-        tuple: (velo, v_incc, v_comp) a tuple containing the velocity field,
-        the incompressible velocity and compressible velocity.
+        tuple: (velo, v_inc, v_comp) a tuple containing the velocity field,
+        the incompressible velocity and compressible velocity, in rad per unit
+        of dx (rad/m for dx in m).
     """
     sy, sx = field.shape
     # meshgrid in k space
