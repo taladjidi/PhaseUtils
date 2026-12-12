@@ -1,45 +1,317 @@
+"""Tests of PhaseUtils.SLM against closed forms in physical variables."""
+
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
 from PhaseUtils.SLM import (
-    grating,
-    phase_amplitude,
-    mgrid,
+    AMP_NORM_EPS,
+    DIFFUSION_MAPS,
+    INV_SINC_DENSE_SAMPLES,
+    INV_SINC_SAMPLES,
+    UINT8_MAX,
+    black_hole_phase_profile,
     bragg_density_profile,
-    SLMscreen,
+    checkerboard,
+    cross,
+    disk,
+    error_diffusion_dithering,
+    grating,
+    hyper_gaussian,
+    inv_sinc,
+    lens,
+    phase_amplitude,
+    phase_only,
+    vortex,
 )
 
-
-def main():
-    # import sys
-    import time
-    import numpy as np
-    import sys
-
-    # from PIL import Image
-    resX, resY = 1920, 1080
-    slm = SLMscreen(0)
-    T = np.zeros(20)
-    for i in range(20):
-        sys.stdout.flush()
-        one = np.ones((resY, resX), dtype=np.uint8)
-        slm_pic = (i % 2) * one[:, 0 : resX // 2] + ((i + 1) % 2) * 255 * one[
-            :, resX // 2 :
-        ]
-        slm_pic = np.random.choice([0, 255], size=(resY, resX)).astype(np.uint8)
-        t0 = time.time()
-        slm.update(slm_pic, delay=1)
-        t = time.time() - t0
-        T[i] = t
-        sys.stdout.write(f"\r{i+1} : time displayed = {t} s")
-    slm.close()
-
-    print(f"\nAverage display time = {np.mean(T)} ({np.std(T)}) s")
-    grat = grating(resY, resX)
-    x = np.random.random((resY, resX)).astype(np.float32)
-    y = np.random.random((resY, resX)).astype(np.float32)
-    phase_amplitude(x, y, grat)
-    mgrid(resY, resX)
-    grating(resY, resX)
-    bragg_density_profile(resY, resX, 1e4, alpha=0.1, width=200)
+# Pattern size in px, not a multiple of the pitches below
+M, N = 48, 70
+SEED = 0
+FLOAT32_EPS = float(np.finfo(np.float32).eps)
+FLOAT64_EPS = float(np.finfo(np.float64).eps)
+# Pixel value of a 2pi phase shift used in the tests: the default
+CAL_VALUE = UINT8_MAX
+# Grating period in px of the first-order test: one period per row, so the
+# first order is DFT bin 1
+BOLDUC_PITCH = 4096
+# Absolute tolerance of float64 elementwise closed forms (cos, arctan2, exp)
+# on O(1) values: a few ulp, 1e3 eps leaves margin for fastmath reordering
+ELEMENTWISE_TOL = 1e3 * FLOAT64_EPS
 
 
-if __name__ == "__main__":
-    main()
+def grating_closed_form(m, n, theta, pitch):
+    """((cos(theta) i + sin(theta) j) mod pitch) / pitch in float64."""
+    ii, jj = np.mgrid[0:m, 0:n]
+    t = np.deg2rad(theta)
+    return np.mod(np.cos(t) * ii + np.sin(t) * jj, pitch) / pitch
+
+
+def grating_tol(m, n, pitch):
+    """Bound on |exp(2i pi g) - exp(2i pi g_ref)| for the float32 grating.
+
+    Rounding c i + s j (|.| <= m + n) to float32 costs (m + n) eps / 2, the
+    division by pitch eps / 2 more (fmod is exact); factor 2 for fastmath.
+    """
+    return 2 * np.pi * 2 * ((m + n) / pitch + 1) * FLOAT32_EPS / 2
+
+
+def circular_distance(phase_a, phase_b):
+    return np.abs(np.exp(1j * phase_a) - np.exp(1j * phase_b))
+
+
+@pytest.fixture
+def amp_phase():
+    rng = np.random.default_rng(SEED)
+    return rng.random((M, N)), 2 * np.pi * rng.random((M, N))
+
+
+def test_import_needs_numpy_and_numba_only():
+    blocked = ("cv2", "screeninfo", "scipy", "matplotlib")
+    code = (
+        "import sys\n"
+        f"for name in {blocked!r}:\n"
+        "    sys.modules[name] = None\n"
+        "import PhaseUtils.SLM\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("theta", [0, 30, 45, 90, 137])
+@pytest.mark.parametrize("pitch", [7, 8])
+def test_grating_closed_form(theta, pitch):
+    g = grating(M, N, theta, pitch)
+    ref = grating_closed_form(M, N, theta, pitch)
+    assert g.shape == (M, N)
+    err = circular_distance(2 * np.pi * g, 2 * np.pi * ref).max()
+    assert err <= grating_tol(M, N, pitch)
+
+
+def test_grating_is_read_only_and_shared():
+    g = grating(M, N, 45, 8)
+    assert g is grating(M, N, 45, 8)
+    with pytest.raises(ValueError):
+        g[0, 0] = 1
+
+
+def test_inv_sinc_inverts_sinc():
+    y = np.linspace(0, 1, 100_001)
+    x = inv_sinc(y)
+    # linear interpolation in t = sqrt(1 - y): |x''(t)| <= 10 pi and
+    # |d/dx sin(x)/x| <= 1/2 give 5 pi h**2 / 8 for node spacing h, for the
+    # table and for the dense samples placing its nodes; plus float64 rounding
+    h = 1 / (INV_SINC_SAMPLES - 1)
+    h_dense = np.sqrt(6) / 6 * np.pi / (INV_SINC_DENSE_SAMPLES - 1)
+    tol = 5 * np.pi * (h**2 + h_dense**2) / 8 + 8 * FLOAT64_EPS
+    assert np.all((x >= -np.pi) & (x <= 0))
+    assert np.abs(np.sinc(x / np.pi) - y).max() <= tol
+    assert inv_sinc(np.array([0.0, 1.0])).tolist() == [-np.pi, 0.0]
+
+
+def test_inv_sinc_keeps_shape_and_nan():
+    y = np.array([[np.nan, 0.5], [-1.0, 2.0]])
+    x = inv_sinc(y)
+    assert x.shape == y.shape
+    assert np.isnan(x[0, 0])
+    assert x[1].tolist() == [-np.pi, 0.0]
+
+
+def test_phase_amplitude_keeps_inputs_and_repeats(amp_phase):
+    amp, phase = amp_phase
+    amp0, phase0 = amp.copy(), phase.copy()
+    grat = grating(M, N, 45, 8)
+    grat0 = grat.copy()
+    first = phase_amplitude(amp, phase)
+    second = phase_amplitude(amp, phase)
+    explicit = phase_amplitude(amp, phase, grat)
+    np.testing.assert_array_equal(amp, amp0)
+    np.testing.assert_array_equal(phase, phase0)
+    np.testing.assert_array_equal(grat, grat0)
+    np.testing.assert_array_equal(first, second)
+    np.testing.assert_array_equal(first, explicit)
+    assert first.dtype == np.uint8
+
+
+def test_phase_amplitude_accepts_integers():
+    rng = np.random.default_rng(SEED)
+    amp = rng.integers(0, 256, (M, N), dtype=np.uint8)
+    phase = rng.integers(-3, 4, (M, N))
+    np.testing.assert_array_equal(
+        phase_amplitude(amp, phase),
+        phase_amplitude(amp.astype(float), phase.astype(float)),
+    )
+
+
+@pytest.mark.parametrize("amp0", [0.1, 0.25, 0.5, 0.75, 1.0])
+@pytest.mark.parametrize("phi0", [0.0, 1.0, -2.5])
+def test_phase_amplitude_first_order_is_target_field(amp0, phi0):
+    """Bolduc et al. (2013) eq. 4: the first order is -A exp(i phi).
+
+    Row 0 holds the maximum amplitude 1, row 1 amp0, both with phase phi0.
+    Grating at 90 deg with one period per row, so the first order of a row
+    is its DFT bin 1 / BOLDUC_PITCH.
+    """
+    amp = np.array([[1.0] * BOLDUC_PITCH, [amp0] * BOLDUC_PITCH])
+    phase = np.full(amp.shape, phi0)
+    pattern = phase_amplitude(amp, phase, theta=90, pitch=BOLDUC_PITCH)
+    field = np.exp(2j * np.pi * pattern / CAL_VALUE)
+    first_order = np.fft.fft(field, axis=1)[:, 1] / BOLDUC_PITCH
+    target = -np.exp(1j * phi0) * amp[:, 0] / (1 + AMP_NORM_EPS)
+    # Koksma bound of the P-point sum, variation <= 4 pi per part, plus the
+    # largest rounding of the phase, pi / CAL_VALUE
+    tol = np.sqrt(2) * 4 * np.pi / BOLDUC_PITCH + np.pi / CAL_VALUE
+    assert np.abs(first_order - target).max() <= tol
+
+
+def test_phase_amplitude_rejects_bad_input(amp_phase):
+    amp, phase = amp_phase
+    with pytest.raises(ValueError):
+        phase_amplitude(amp, phase[:, 1:])
+    with pytest.raises(ValueError):
+        phase_amplitude(amp, phase, grating(M, N + 1))
+    with pytest.raises(ValueError):
+        phase_amplitude(amp, phase, cal_value=UINT8_MAX + 1)
+
+
+@pytest.mark.parametrize("theta, pitch", [(45, 8), (90, 7)])
+def test_phase_only_closed_form(amp_phase, theta, pitch):
+    amp, phase = amp_phase
+    amp0, phase0 = amp.copy(), phase.copy()
+    pattern = phase_only(amp, phase, theta, pitch)
+    np.testing.assert_array_equal(amp, amp0)
+    np.testing.assert_array_equal(phase, phase0)
+    np.testing.assert_array_equal(pattern, phase_only(amp, phase, theta, pitch))
+    target = phase + 2 * np.pi * grating_closed_form(M, N, theta, pitch)
+    # floor quantisation: displayed phase within one level below the target
+    shown = 2 * np.pi * (pattern + 0.5) / CAL_VALUE
+    tol = np.pi / CAL_VALUE + grating_tol(M, N, pitch)
+    assert circular_distance(shown, target).max() <= tol
+
+
+def test_phase_only_accepts_integers():
+    rng = np.random.default_rng(SEED)
+    phase = rng.integers(-3, 4, (M, N))
+    intensity = np.ones((M, N), dtype=np.uint8)
+    np.testing.assert_array_equal(
+        phase_only(intensity, phase), phase_only(intensity, phase.astype(float))
+    )
+
+
+def band(index, centre, width):
+    start = centre - width // 2
+    return (index >= start) & (index < start + width)
+
+
+@pytest.mark.parametrize(
+    "m, n, i0, j0, width",
+    [
+        (10, 12, None, None, 2),
+        (10, 12, None, None, 3),
+        (9, 9, 0, 0, 2),
+        (9, 9, -5, 20, 2),
+    ],
+)
+def test_cross(m, n, i0, j0, width):
+    ii, jj = np.mgrid[0:m, 0:n]
+    ci = m // 2 if i0 is None else i0
+    cj = n // 2 if j0 is None else j0
+    expected = band(ii, ci, width) | band(jj, cj, width)
+    np.testing.assert_array_equal(cross(m, n, i0, j0, width), expected)
+
+
+def test_checkerboard():
+    gridsize = 3
+    ii, jj = np.mgrid[0:M, 0:N]
+    expected = (ii // gridsize + jj // gridsize) % 2 == 1
+    np.testing.assert_array_equal(checkerboard(M, N, gridsize), expected)
+
+
+@pytest.mark.parametrize("ll", [1, 2, -1])
+def test_black_hole_phase_profile(ll):
+    x_center, y_center, r_velocity, pitch = 3.5, -2.0, 50e-6, 8e-6
+    y, x = np.mgrid[0:M, 0:N]
+    x = (x - N / 2 - x_center) * pitch
+    y = (y - M / 2 - y_center) * pitch
+    expected = ll * np.arctan2(y, x) - 2 * np.pi * np.sqrt(
+        np.hypot(x, y) / r_velocity
+    )
+    out = black_hole_phase_profile(
+        M, N, x_center, y_center, ll, r_velocity=r_velocity, SLM_pitch=pitch
+    )
+    assert circular_distance(out, expected).max() <= ELEMENTWISE_TOL
+
+
+def test_black_hole_phase_profile_requires_r_velocity():
+    with pytest.raises(TypeError):
+        black_hole_phase_profile(M, N, 0, 0)
+    with pytest.raises(ValueError):
+        black_hole_phase_profile(M, N, 0, 0, r_velocity=0)
+
+
+@pytest.mark.parametrize("m, width", [(100, 250), (100, 21), (101, 40)])
+def test_bragg_density_profile(m, width):
+    kp, alpha, pitch = 1.3e4, 0.1, 8e-6
+    ii, jj = np.mgrid[0:m, 0:N]
+    expected = 1 - alpha * (1 + np.cos(2 * np.pi * kp * jj * pitch)) / 2
+    expected[~band(ii, m // 2, width)] = 0
+    out = bragg_density_profile(m, N, kp, alpha, pitch, width)
+    np.testing.assert_allclose(out, expected, rtol=0, atol=ELEMENTWISE_TOL)
+
+
+def test_lens():
+    f, d, wvl = 0.5, 8e-6, 780e-9
+    y, x = np.mgrid[0:M, 0:N]
+    r2 = ((x - N / 2) * d) ** 2 + ((y - M / 2) * d) ** 2
+    expected = np.pi * r2 / (wvl * f)
+    assert circular_distance(lens(M, N, f, d, wvl), expected).max() <= (
+        ELEMENTWISE_TOL
+    )
+
+
+@pytest.mark.parametrize("ll", [1, 2, -1])
+def test_vortex(ll):
+    i0, j0 = 20.3, 33.7
+    ii, jj = np.mgrid[0:M, 0:N]
+    expected = ll * np.arctan2(jj - j0, ii - i0)
+    out = vortex(M, N, i0, j0, ll)
+    assert circular_distance(out, expected).max() <= ELEMENTWISE_TOL
+
+
+def test_vortex_core_is_zero():
+    assert vortex(M, N, 20, 30, -1)[20, 30] == 0
+
+
+@pytest.mark.parametrize("k", [2, 4, 10])
+def test_hyper_gaussian(k):
+    radius = 12
+    y, x = np.mgrid[0:M, 0:N]
+    r = np.hypot(x - N / 2, y - M / 2)
+    out = hyper_gaussian(M, N, radius, k)
+    np.testing.assert_allclose(
+        out, np.exp(-((r / radius) ** k)), rtol=0, atol=ELEMENTWISE_TOL
+    )
+    assert out[M // 2, N // 2] == 1
+    assert out[M // 2, N // 2 + radius] == pytest.approx(np.exp(-1))
+
+
+def test_disk_area():
+    radius = 20
+    area = np.count_nonzero(disk(4 * radius, 4 * radius, radius))
+    # lattice points vs area: within the annulus of half-width sqrt(2) / 2
+    assert abs(area - np.pi * radius**2) <= 2 * np.sqrt(2) * np.pi * radius
+
+
+@pytest.mark.parametrize("name", sorted(DIFFUSION_MAPS))
+def test_error_diffusion_dithering(name):
+    diff_map = DIFFUSION_MAPS[name]
+    ii, jj = np.mgrid[0:M, 0:N]
+    image = (ii + jj) / (M + N - 2)
+    out = error_diffusion_dithering(image.copy(), diff_map)
+    assert set(np.unique(out)) <= {0.0, 1.0}
+    # each pixel's error, at most 1/2, leaks only from the pixels within the
+    # map's reach of the bottom, left and right edges
+    reach = max(np.abs(diff_map[:, 0]).max(), diff_map[:, 1].max())
+    tol = 0.5 * reach * (N + 2 * M) / (M * N)
+    assert abs(out.mean() - image.mean()) <= tol

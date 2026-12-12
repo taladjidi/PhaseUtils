@@ -7,23 +7,39 @@ import math
 from functools import lru_cache
 from typing import Any
 
-import cv2
 import numba
 import numpy as np
-import screeninfo
-from scipy.interpolate import make_interp_spline
 
-from PhaseUtils.fast_interp import interp1d
-
-x = np.linspace(-np.pi, 1e-15, 100)
-y = np.sin(x) / x
-y[-1] = 1
-# carry out the interpolation
-interpolator = make_interp_spline(y, x, k=1)
-N_interp = 2000
-f = interpolator(np.linspace(0, 1, N_interp))
-f[-1] = 0
-inv_sinc = interp1d(0, 1, 1 / N_interp, f, e=3, k=1)
+# inv_sinc interpolates x(t), the root in [-pi, 0] of sin(x)/x = 1 - t**2,
+# linearly on INV_SINC_SAMPLES nodes uniform in t in [0, 1]: O(1) per value,
+# and x(t) is smooth where x(y) has a sqrt singularity at y = 1. With
+# |x''(t)| <= 10 pi (its value at t = 1) and |d/dx sin(x)/x| <= 1/2,
+# |sinc(inv_sinc(y)) - y| <= 5 pi h**2 / 8 with h = 1/(INV_SINC_SAMPLES - 1):
+# 1.2e-7 here, far below an 8-bit phase step.
+INV_SINC_SAMPLES = 2**12
+# Samples of sin(x)/x on [-pi, 0] that place the nodes. Their spacing in t is
+# at most sqrt(6)/6 * pi / (INV_SINC_DENSE_SAMPLES - 1), so the nodes add at
+# most 5 pi / 8 times its square, 7.5e-10, to the error above.
+INV_SINC_DENSE_SAMPLES = 2**16
+_INV_SINC_DENSE_X = np.linspace(-np.pi, 0.0, INV_SINC_DENSE_SAMPLES)
+# x at t_k = k / (INV_SINC_SAMPLES - 1); t of the dense samples, reversed to
+# increase as np.interp requires
+INV_SINC_X = np.interp(
+    np.linspace(0.0, 1.0, INV_SINC_SAMPLES),
+    np.sqrt(1.0 - np.sinc(_INV_SINC_DENSE_X / np.pi))[::-1],
+    _INV_SINC_DENSE_X[::-1],
+)
+INV_SINC_X.setflags(write=False)
+# Added to the amplitude maximum so the normalised amplitude stays below 1 and
+# an all-zero amplitude stays finite (dimensionless)
+AMP_NORM_EPS = 1e-3
+# Largest pixel value of the uint8 patterns sent to the SLM
+UINT8_MAX = 255
+# Default pixel value giving a 2pi phase shift: UINT8_MAX, so a pattern value
+# round(psi * cal_value) with psi in [0, 1] never wraps in the uint8 cast
+DEFAULT_CAL_VALUE = UINT8_MAX
+# Number of (m, n, theta, pitch) gratings kept by grating's cache
+GRATING_CACHE_SIZE = 10
 DIFFUSION_MAPS = {}
 DIFFUSION_MAPS["floyd-steinberg"] = np.array(
     [
@@ -121,6 +137,11 @@ DIFFUSION_MAPS["sierra-2-4a"] = np.array(
 
 
 class SLMscreen:
+    """Borderless full-screen window on the SLM's monitor.
+
+    Needs the `slm` extra (opencv-python, screeninfo), imported on use only.
+    """
+
     def __init__(self, position: int, name: str = "SLM"):
         """Initializes the SLM screen
 
@@ -128,6 +149,9 @@ class SLMscreen:
             position (int): Position of the SLM screen
             name (str, optional): Name of the SLM window. Defaults to "SLM".
         """
+        import cv2
+        import screeninfo
+
         self.shift = None
         for m in screeninfo.get_monitors():
             if m.name is None:
@@ -154,6 +178,8 @@ class SLMscreen:
             A (np.ndarray): Array
             delay (int, optional): Delay in ms. Defaults to 1.
         """
+        import cv2
+
         assert (
             A.dtype == np.uint8
         ), "Only 8 bits patterns are supported by the SLM !"
@@ -161,24 +187,82 @@ class SLMscreen:
         cv2.waitKey(1 + delay)
 
     def close(self):
+        import cv2
+
         cv2.destroyWindow(self.name)
+
+
+@numba.njit(cache=True, parallel=True, boundscheck=False)
+def _inv_sinc(y: np.ndarray, x_nodes: np.ndarray) -> np.ndarray:
+    """Linear interpolation of x(t), t = sqrt(1 - y), on uniform nodes in t.
+
+    Args:
+        y (np.ndarray): 1-D values, clamped to [0, 1]; NaN gives NaN.
+        x_nodes (np.ndarray): x(t) at t = k / (len(x_nodes) - 1).
+
+    Returns:
+        np.ndarray: x for each y.
+    """
+    last = x_nodes.shape[0] - 1
+    out = np.empty(y.shape, dtype=np.float64)
+    for k in numba.prange(y.shape[0]):
+        if np.isnan(y[k]):
+            out[k] = np.nan
+        else:
+            pos = math.sqrt(1.0 - min(max(y[k], 0.0), 1.0)) * last
+            node = min(int(pos), last - 1)
+            frac = pos - node
+            out[k] = x_nodes[node] + frac * (x_nodes[node + 1] - x_nodes[node])
+    return out
+
+
+def inv_sinc(y: np.ndarray) -> np.ndarray:
+    """Inverse of sin(x)/x on x in [-pi, 0].
+
+    Args:
+        y (np.ndarray): Values in [0, 1]. Values outside are clamped: below 0
+          gives -pi, above 1 gives 0.
+
+    Returns:
+        np.ndarray: x in [-pi, 0] such that sin(x)/x = y, as float64, with
+          the shape of y.
+    """
+    y = np.asarray(y, dtype=np.float64)
+    return _inv_sinc(y.ravel(), INV_SINC_X).reshape(y.shape)
+
+
+def _check_cal_value(cal_value: float) -> None:
+    """Raise ValueError unless 0 < cal_value <= UINT8_MAX (no uint8 wrap)."""
+    if not 0 < cal_value <= UINT8_MAX:
+        raise ValueError(
+            f"cal_value must be in (0, {UINT8_MAX}] for uint8 patterns, "
+            f"got {cal_value}"
+        )
 
 
 @numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
 def _phase_amplitude(
-    amp: np.ndarray, phase: np.ndarray, grat: np.ndarray
-) -> None:
-    for i in numba.prange(amp.shape[0]):
-        for j in numba.prange(amp.shape[1]):
-            grat[i, j] *= 2 * np.pi
-            amp[i, j] /= np.pi
-            amp[i, j] += 1
-            phase[i, j] -= np.pi * amp[i, j]
-            # generate modulation field according to eq.9
-            phase[i, j] += grat[i, j]
-            phase[i, j] %= 2 * np.pi
-            phase[i, j] *= amp[i, j]
-            phase[i, j] /= 2.0 * np.pi
+    x_amp: np.ndarray, phase: np.ndarray, grat: np.ndarray
+) -> np.ndarray:
+    """Bolduc et al. hologram in units of 2pi, in a new array.
+
+    Args:
+        x_amp (np.ndarray): inv_sinc of the normalised amplitude, in [-pi, 0].
+        phase (np.ndarray): Target phase in rad.
+        grat (np.ndarray): Grating in units of its period, in [0, 1).
+
+    Returns:
+        np.ndarray: M * Mod(F + 2pi grat, 2pi) / 2pi, in [0, 1).
+    """
+    out = np.empty(x_amp.shape, dtype=np.float64)
+    for i in numba.prange(x_amp.shape[0]):
+        for j in range(x_amp.shape[1]):
+            # eq. 4: M = 1 + sinc^-1(A) / pi
+            mod_depth = 1.0 + x_amp[i, j] / np.pi
+            # eq. 9 with F = phase - pi * M
+            arg = phase[i, j] - np.pi * mod_depth + 2.0 * np.pi * grat[i, j]
+            out[i, j] = mod_depth * (arg % (2.0 * np.pi)) / (2.0 * np.pi)
+    return out
 
 
 def phase_amplitude(
@@ -187,40 +271,51 @@ def phase_amplitude(
     grat: np.ndarray | None = None,
     theta: int = 45,
     pitch: int = 8,
-    cal_value: int = 256,
+    cal_value: int = DEFAULT_CAL_VALUE,
 ) -> np.ndarray:
-    """Function to generate SLM pattern with given intensity and phase
+    """Function to generate SLM pattern with given amplitude and phase
     Based on Bolduc et al. Exact solution to simultaneous intensity and
     phase encryption with a single phase-only hologram
     https://opg.optica.org/ol/fulltext.cfm?uri=ol-38-18-3546&id=260924
 
+    The first diffraction order of the pattern has amplitude
+    amp / (max(amp) + AMP_NORM_EPS) and phase `phase` (up to a constant).
+    The inputs are not modified; integer arrays are accepted.
+
     Args:
-        intensity (np.ndarray): Intensity mask
-        phase (np.ndarray): Phase mask
-        theta (int, optional): Angle of the grating in degrees. Defaults to 45.
-        pitch (int, optional): Pixel pitch of the grating in px
-        cal_value (int, optional): Pixel value corresponding to a 2pi dephasing
-          on the SLM.
+        amp (np.ndarray): Amplitude mask (not intensity), any real dtype.
+        phase (np.ndarray): Phase mask in rad, same shape as amp.
+        grat (np.ndarray, optional): Grating in units of its period, same
+          shape as amp. Defaults to grating(*amp.shape, theta, pitch).
+        theta (int, optional): Angle of the grating in degrees, used when
+          grat is None. Defaults to 45.
+        pitch (int, optional): Period of the grating in px, used when grat
+          is None. Defaults to 8.
+        cal_value (int, optional): Pixel value corresponding to a 2pi
+          dephasing on the SLM, in (0, 255]. Defaults to 255.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        np.ndarray: The uint8 phase mask to display on the SLM
+
+    Raises:
+        ValueError: If the shapes of amp, phase and grat differ, or cal_value
+          is outside (0, 255].
     """
-    # check that shapes match
-    assert (
-        amp.shape == phase.shape
-    ), "Shape mismatch between phase and intensity !"
-    m, n = amp.shape
-    # normalize input to less than 1 for the inv_sinc function
-    amp /= np.nanmax(amp) + 1e-3
-    # generate grating with given angle
+    if amp.shape != phase.shape:
+        raise ValueError(
+            f"Shape mismatch between amp {amp.shape} and phase {phase.shape}"
+        )
+    _check_cal_value(cal_value)
     if grat is None:
-        grat = grating(m, n, theta, pitch)
-    # eq 4
-    amp = inv_sinc(amp)
-    _phase_amplitude(amp, phase, grat)
-    phase *= cal_value
-    phase = np.round(phase)
-    return phase.astype(np.uint8)
+        grat = grating(*amp.shape, theta, pitch)
+    elif grat.shape != amp.shape:
+        raise ValueError(
+            f"Shape mismatch between grat {grat.shape} and amp {amp.shape}"
+        )
+    # normalised below 1, the domain of inv_sinc, into a new array
+    x_amp = inv_sinc(amp / (np.nanmax(amp) + AMP_NORM_EPS))
+    psi = _phase_amplitude(x_amp, phase, grat)
+    return np.round(psi * cal_value).astype(np.uint8)
 
 
 def phase_only(
@@ -228,38 +323,38 @@ def phase_only(
     phase: np.ndarray,
     theta: int = 45,
     pitch: int = 8,
-    cal_value: int = 255,
+    cal_value: int = DEFAULT_CAL_VALUE,
 ) -> np.ndarray:
     """Function to generate SLM pattern with only phase
 
+    The inputs are not modified; integer arrays are accepted.
+
     Args:
-        intensity (np.ndarray): Intensity mask.
-        phase (np.ndarray): Phase mask
+        intensity (np.ndarray): Intensity mask, only checked against the
+          shape of phase: a phase-only pattern does not use it.
+        phase (np.ndarray): Phase mask in rad
         theta (int, optional): Angle of the grating in degrees. Defaults to 45.
-        pitch (int, optional): Pixel pitch of the grating in px
-        cal_value (int, optional): Pixel value corresponding to a 2pi dephasing
-          on the SLM.
+        pitch (int, optional): Period of the grating in px. Defaults to 8.
+        cal_value (int, optional): Pixel value corresponding to a 2pi
+          dephasing on the SLM, in (0, 255]. Defaults to 255.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
-    """
-    # check that shapes match
-    assert (
-        intensity.shape == phase.shape
-    ), "Shape mismatch between phase and intensity !"
-    m, n = intensity.shape
-    # normalize input
-    intensity = intensity / np.nanmax(intensity)
-    # generate grating with given angle
-    grat = grating(m, n, theta, pitch)
-    grat *= 2 * np.pi
-    # generate modulation field according to eq.9
-    field = np.exp(1j * grat + 1j * phase)
-    phase_map = np.angle(field) + 2.0 * np.pi
-    phase_map = phase_map % (2.0 * np.pi) / (2.0 * np.pi) * cal_value
-    phase_map = phase_map // 1
+        np.ndarray: The uint8 phase mask to display on the SLM,
+          floor(Mod(phase + 2pi grat, 2pi) / 2pi * cal_value)
 
-    return phase_map.astype(np.uint8)
+    Raises:
+        ValueError: If the shapes of intensity and phase differ, or cal_value
+          is outside (0, 255].
+    """
+    if intensity.shape != phase.shape:
+        raise ValueError(
+            f"Shape mismatch between intensity {intensity.shape} and phase "
+            f"{phase.shape}"
+        )
+    _check_cal_value(cal_value)
+    grat = grating(*phase.shape, theta, pitch)
+    phase_map = np.mod(phase + 2.0 * np.pi * grat, 2.0 * np.pi)
+    return np.floor(phase_map / (2.0 * np.pi) * cal_value).astype(np.uint8)
 
 
 @lru_cache(maxsize=10)
@@ -282,21 +377,8 @@ def mgrid(m: int, n: int):
     return yy, xx
 
 
-@lru_cache(maxsize=10)
 @numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
-def grating(m: int, n: int, theta: float = 90, pitch: int = 8) -> np.ndarray:
-    """Generates a grating of size (m, n)
-
-    Args:
-        m (int): Size along i axis
-        n (int): Size along j axis
-        theta (float, optional): Angle of the grating in degrees.
-          Defaults to 90.
-        pitch (int, optional): Pixel pitch. Defaults to 8.
-
-    Returns:
-        np.ndarray: Array representing the grating
-    """
+def _grating(m: int, n: int, theta: float, pitch: int) -> np.ndarray:
     grating = np.zeros((m, n), dtype=np.float32)
     c = math.cos(np.pi / 180 * theta)
     s = math.sin(np.pi / 180 * theta)
@@ -306,6 +388,29 @@ def grating(m: int, n: int, theta: float = 90, pitch: int = 8) -> np.ndarray:
             grating[i, j] %= pitch
             grating[i, j] /= pitch
     return grating
+
+
+@lru_cache(maxsize=GRATING_CACHE_SIZE)
+def grating(m: int, n: int, theta: float = 90, pitch: int = 8) -> np.ndarray:
+    """Generates a grating of size (m, n)
+
+    The array is cached and shared between calls, so it is read-only: copy
+    it before modifying it.
+
+    Args:
+        m (int): Size along i axis
+        n (int): Size along j axis
+        theta (float, optional): Angle of the grating in degrees.
+          Defaults to 90.
+        pitch (int, optional): Pixel pitch. Defaults to 8.
+
+    Returns:
+        np.ndarray: Read-only float32 array
+          ((cos(theta) i + sin(theta) j) mod pitch) / pitch
+    """
+    out = _grating(m, n, theta, pitch)
+    out.setflags(write=False)
+    return out
 
 
 @numba.njit(fastmath=True, cache=True, boundscheck=False)
@@ -461,30 +566,43 @@ def hyper_gaussian(
     ii, jj = np.mgrid[0:m, 0:n]
     jj = jj - n / 2
     ii = ii - m / 2
-    out = np.zeros_like(ii, dtype="uint8")
     Radii = np.sqrt(ii**2 + jj**2)
     out = np.exp(-(Radii**k) / R**k)
     return out
 
 
+def _band(centre: int, width: int) -> slice:
+    """Slice of the `width` indices from centre - width // 2, clipped at 0."""
+    start = centre - width // 2
+    return slice(max(start, 0), max(start + width, 0))
+
+
 def cross(
-    m: int, n: int, x0: int = 0, y0: int = 0, width: int = 2
+    m: int,
+    n: int,
+    i0: int | None = None,
+    j0: int | None = None,
+    width: int = 2,
 ) -> np.ndarray:
     """Defines a cross pattern for alignment
 
     Args:
         m (int): Size in i
         n (int): Size in j
-        x0 (int, optional): Center position in x. Defaults to 0.
-        y0 (int, optional): Center position in y. Defaults to 0.
+        i0 (int, optional): Row of the horizontal bar. Defaults to m // 2.
+        j0 (int, optional): Column of the vertical bar. Defaults to n // 2.
         width (int, optional): Width of the cross in px. Defaults to 2.
 
     Returns:
-        np.ndarray: _description_
+        np.ndarray: uint8 array, 1 on the rows i0 - width // 2 to
+          i0 - width // 2 + width - 1 and on the same columns around j0,
+          0 elsewhere
     """
+    i0 = m // 2 if i0 is None else i0
+    j0 = n // 2 if j0 is None else j0
     out = np.zeros((m, n), dtype="uint8")
-    out[x0 - width // 2 : x0 + width // 2, :] = 1
-    out[:, y0 - width // 2 : y0 + width // 2] = 1
+    out[_band(i0, width), :] = 1
+    out[:, _band(j0, width)] = 1
     return out
 
 
@@ -515,8 +633,8 @@ def checkerboard(m: int, n: int, gridsize: int = 20) -> np.ndarray:
     Returns:
         np.ndarray: The phase mask to display on the SLM
     """
-    x = np.zeros((1080, 1920), dtype=bool)
-    X, Y = np.mgrid[0 : x.shape[0], 0 : x.shape[1]]
+    x = np.zeros((m, n), dtype=bool)
+    X, Y = np.mgrid[0:m, 0:n]
     condx = X % (2 * gridsize) < gridsize
     condy = Y % (2 * gridsize) < gridsize
     x[np.logical_xor(condx, condy)] = True
@@ -538,8 +656,7 @@ def vortex(
     Returns:
         np.ndarray: The phase mask to display on the SLM
     """
-    x = np.zeros((m, n), dtype=bool)
-    ii, jj = np.mgrid[0 : x.shape[0], 0 : x.shape[1]]
+    ii, jj = np.mgrid[0:m, 0:n]
     out = np.angle((ii - i + 1j * (jj - j)) ** ll)
     out[np.isnan(out)] = 0
     return out
@@ -586,25 +703,35 @@ def black_hole_phase_profile(
     x_center: float,
     y_center: float,
     ll: int = 1,
-    r_velocity: float = 0,
+    *,
+    r_velocity: float,
     SLM_pitch: float = 8e-6,
 ) -> np.ndarray:
     """Defines a 2D Kerr rotating black hole profile
 
+    Phase ll * atan2(y, x) - 2pi sqrt(r / r_velocity), with x, y in m from
+    the vortex at (x_center, y_center) px from the pattern centre.
+
     Args:
         m (int): Size of the pattern in i
         n (int): Size of the pattern in j
-        x_center (float): x center of the vortex
-        y_center (float): y center of the vortex
-        l (int): Charge of the vortex
-        r_velocity (float): Radial velocity
+        x_center (float): x (column) offset of the vortex in px
+        y_center (float): y (row) offset of the vortex in px
+        ll (int): Charge of the vortex
+        r_velocity (float): Length scale of the radial phase in m, > 0
+        SLM_pitch (float): Pixel pitch of the SLM in m
 
     Returns:
         np.ndarray: The phase mask to display on the SLM
+
+    Raises:
+        ValueError: If r_velocity <= 0.
     """
+    if r_velocity <= 0:
+        raise ValueError(f"r_velocity must be > 0, got {r_velocity}")
     XX, YY = np.meshgrid(
-        np.linspace(-n / 2, n / 2, n, dtype=float) * SLM_pitch,
-        np.linspace(-m / 2, m / 2, m, dtype=float) * SLM_pitch,
+        (np.arange(n) - n / 2) * SLM_pitch,
+        (np.arange(m) - m / 2) * SLM_pitch,
     )
     XX = XX - x_center * SLM_pitch
     YY = YY - y_center * SLM_pitch
@@ -640,8 +767,10 @@ def bragg_density_profile(
             inten[i, j] -= (
                 alpha * (1 + np.cos(2 * np.pi * kp * j * SLM_pitch)) / 2
             )
-    inten[0 : m // 2 - width // 2, :] = 0
-    inten[m // 2 + width // 2 :, :] = 0
+    # keep the `width` rows from m // 2 - width // 2, clipped at row 0
+    start = m // 2 - width // 2
+    inten[0 : max(start, 0), :] = 0
+    inten[start + width :, :] = 0
     return inten
 
 
@@ -765,8 +894,8 @@ def lens(
     Returns:
         np.ndarray: The lens phase profile
     """
-    x = np.linspace(-n / 2, n / 2, n) * d
-    y = np.linspace(-m / 2, m / 2, m) * d
+    x = (np.arange(n) - n / 2) * d
+    y = (np.arange(m) - m / 2) * d
     X, Y = np.meshgrid(x, y)
     return np.angle(np.exp(1j * 2 * np.pi * (X**2 + Y**2) / (2 * f * wvl)))
 
