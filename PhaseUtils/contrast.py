@@ -1,296 +1,13 @@
-# -*-coding:utf-8 -*
-
-import numpy as np
 from functools import lru_cache
-import pickle
-import pyfftw
-import matplotlib.pyplot as plt
-from scipy.ndimage import gaussian_filter
-from skimage import filters, measure, morphology, restoration
-from skimage.segmentation import clear_border, flood
-from scipy import optimize
-
-# from numbalsoda import lsoda_sig, lsoda
-import numba
-import cmath
-import math
 from typing import Any
-import multiprocessing
 
-# cupy available logic
-try:
-    import cupy as cp
+import numba
+import numpy as np
+from scipy import fft, optimize
+from scipy.ndimage import gaussian_filter
 
-    CUPY_AVAILABLE = True
-except ImportError:
-    CUPY_AVAILABLE = False
-if CUPY_AVAILABLE:
-    from numba import cuda
-
-pyfftw.interfaces.cache.enable()
-pyfftw.config.NUM_THREADS = multiprocessing.cpu_count()
-# try to load previous fftw wisdom
-try:
-    with open("fft.wisdom", "rb") as file:
-        wisdom = pickle.load(file)
-        pyfftw.import_wisdom(wisdom)
-except FileNotFoundError:
-    print("No FFT wisdom found, starting over ...")
-
-if CUPY_AVAILABLE:
-
-    @cuda.jit(fastmath=True)
-    def _az_avg_cp(
-        image: cp.ndarray, prof: cp.ndarray, prof_counts: cp.ndarray, center: tuple
-    ):
-        """Kernel for azimuthal average calculation
-
-        Args:
-            image (cp.ndarray): The image from which to calculate the azimuthal average
-            prof (cp.ndarray): A vector containing the bins
-            prof_counts (cp.ndarray): A vector of same size as prof to count each bin
-        """
-        i, j = numba.cuda.grid(2)
-        if i < image.shape[0] and j < image.shape[1]:
-            dist = round(math.sqrt((i - center[1]) ** 2 + (j - center[0]) ** 2))
-            prof[dist] += image[i, j]
-            prof_counts[dist] += 1
-
-    def az_avg_cp(image: cp.ndarray, center: tuple) -> cp.ndarray:
-        """Calculates the azimuthally averaged radial profile.
-
-        Args:
-            image (cp.ndarray): The 2D image
-            center (tuple): The [x,y] pixel coordinates used as the center. Defaults to None,
-            which then uses the center of the image (including fractional pixels).
-
-        Returns:
-            cp.ndarray: prof the radially averaged profile
-        """
-        # Calculate the indices from the image
-        max_r = max(
-            [
-                cp.hypot(center[0], center[1]),
-                cp.hypot(center[0] - image.shape[1], center[1]),
-                cp.hypot(center[0] - image.shape[1], center[1] - image.shape[0]),
-                cp.hypot(center[0], center[1] - image.shape[0]),
-            ]
-        )
-        r = cp.arange(1, int(max_r) + 1, 1)
-        prof = cp.zeros_like(r, dtype=np.float32)
-        prof_counts = cp.zeros_like(r, dtype=np.float32)
-        tpb = 16
-        bpgx = math.ceil(image.shape[0] / tpb)
-        bpgy = math.ceil(image.shape[1] / tpb)
-        _az_avg_cp[(bpgx, bpgy), (tpb, tpb)](image, prof, prof_counts, center)
-        prof /= prof_counts
-        return prof
-
-    def cache_cp(
-        radius: int,
-        center: tuple = (1024, 1024),
-        out: bool = True,
-        nb_pix: tuple = (2048, 2048),
-    ) -> cp.ndarray:
-        """Defines a circular mask
-
-        Args:
-            radius (int): Radius of the mask
-            center (tuple, optional): Center of the mask. Defaults to (1024, 1024).
-            out (bool, optional): Masks the outside of the disk. Defaults to True.
-            nb_pix (tuple, optional): Shape of the mask. Defaults to (2048, 2048).
-
-        Returns:
-            cp.ndarray: The array of booleans defining the mask
-        """
-        Y, X = cp.ogrid[: nb_pix[0], : nb_pix[1]]
-        dist_from_center = cp.hypot(X - center[0], Y - center[1])
-
-        if out:
-            mask = dist_from_center <= radius
-        else:
-            mask = dist_from_center > radius
-
-        return mask
-
-    @cuda.jit((numba.complex64[:, :], numba.float32[:, :]), fastmath=True)
-    def angle_fast_cp(x: cp.ndarray, out: cp.ndarray) -> None:
-        """Accelerates a smidge angle by using fastmath
-
-        Args:
-            x (np.ndarray): The complex field
-
-        Returns:
-            np.ndarray: the argument of the complex field
-        """
-        i, j = cuda.grid(2)
-        if i < x.shape[0]:
-            if j < x.shape[1]:
-                out[i, j] = cmath.phase(x[i, j])
-
-    def im_osc_fast_t_cp(
-        im: cp.ndarray, radius: int = None, cont: bool = False, quadran: str = "upper"
-    ) -> cp.ndarray:
-        """Fast field recovery assuming ideal reference angle i.e minimum fringe size of sqrt(2) pixels
-        Truncated for optimal speed
-        Args:
-            im (cp.ndarray): Interferogram
-            radius (int, optional): Radius of filter in px. Defaults to 512.
-            return_cont (bool, optionnal): Returns the continuous part of the field. Defaults to False.
-
-        Returns:
-            cp.ndarray: Recovered field
-        """
-        if radius is None:
-            radius = max(im.shape) // 4
-        # center of first quadran
-        if quadran == "upper":
-            center = (im.shape[0] // 4, im.shape[1] // 4)
-        elif quadran == "lower":
-            center = (im.shape[0] // 4 + im.shape[0] // 2, im.shape[1] // 4)
-        assert len(im.shape) == 2, "Can only work with 2D images !"
-        # center of first quadran
-        im_ifft = cp.zeros((im.shape[0] // 2, im.shape[1] // 2), dtype=np.complex64)
-        im_fft = cp.fft.rfft2(im)
-        Y, X = cp.ogrid[: im_fft.shape[0], : im_fft.shape[1]]
-        dist_from_center = cp.hypot(X - center[1], Y - center[0])
-        mask = dist_from_center > radius
-        if cont:
-            cont_size = int((np.sqrt(2) - 1) * radius)
-            im_ifft_cont = cp.empty(
-                (im.shape[0] // 2, im.shape[1] // 2), dtype=np.complex64
-            )
-            mask_cont = cache_cp(
-                cont_size, out=False, center=(0, 0), nb_pix=im_ifft_cont.shape
-            )
-            mask_cont = cp.logical_xor(
-                mask_cont,
-                cache_cp(
-                    cont_size,
-                    out=False,
-                    center=(0, im_ifft_cont.shape[0]),
-                    nb_pix=im_ifft_cont.shape,
-                ),
-            )
-            im_ifft_cont[0 : im_ifft_cont.shape[0] // 2, :] = im_fft[
-                0 : im_ifft_cont.shape[0] // 2, 0 : im_ifft_cont.shape[1]
-            ]
-            im_ifft_cont[im_ifft_cont.shape[0] // 2 :, :] = im_fft[
-                im_fft.shape[0] - im_ifft_cont.shape[0] // 2 : im_fft.shape[0],
-                0 : im_ifft_cont.shape[1],
-            ]
-            im_ifft_cont[cp.logical_not(mask_cont)] = 0
-            im_cont = cp.fft.ifft2(im_ifft_cont)
-        im_fft[mask] = 0
-        if quadran == "upper":
-            im_ifft[:, :] = im_fft[: im_fft.shape[0] // 2, : im_fft.shape[1] - 1]
-        elif quadran == "lower":
-            im_ifft[:, :] = im_fft[im_fft.shape[0] // 2 :, : im_fft.shape[1] - 1]
-        im_ifft = cp.fft.fftshift(im_ifft)
-        im_ifft = cp.fft.ifft2(im_ifft)
-        im_ifft *= cp.exp(
-            -1j * cp.angle(im_ifft[im_ifft.shape[0] // 2, im_ifft.shape[1] // 2])
-        )
-        if cont:
-            return im_cont, im_ifft
-        return im_ifft
-
-    def im_osc_fast_cp(
-        im: cp.ndarray, radius: int = 0, cont: bool = False
-    ) -> cp.ndarray:
-        """Fast field recovery assuming ideal reference angle
-
-        Args:
-            im (cp.ndarray): Interferogram
-            radius (int, optional): Radius of filter in px. Defaults to 512.
-            return_cont (bool, optionnal): Returns the continuous part of the field. Defaults to False.
-
-        Returns:
-            cp.ndarray: Recovered field
-        """
-        if radius == 0:
-            radius = min(im.shape) // 4
-        center = (im.shape[0] // 4, im.shape[1] // 4)
-        assert len(im.shape) == 2, "Can only work with 2D images !"
-        # center of first quadran
-        im_ifft = cp.zeros((im.shape[0], im.shape[1]), dtype=np.complex64)
-        im_fft = cp.fft.rfft2(im)
-        Y, X = cp.ogrid[: im_fft.shape[0], : im_fft.shape[1]]
-        dist_from_center = cp.hypot(X - center[1], Y - center[0])
-        mask = dist_from_center > radius
-        if cont:
-            cont_size = int((np.sqrt(2) - 1) * radius)
-            im_ifft_cont = im_fft.copy()
-            mask_cont = cache_cp(
-                cont_size, out=False, center=(0, 0), nb_pix=im_ifft_cont.shape
-            )
-            mask_cont = cp.logical_xor(
-                mask_cont,
-                cache_cp(
-                    cont_size,
-                    out=False,
-                    center=(0, im_ifft_cont.shape[0]),
-                    nb_pix=im_ifft_cont.shape,
-                ),
-            )
-            im_ifft_cont[cp.logical_not(mask_cont)] = 0
-            im_cont = cp.fft.irfft2(im_ifft_cont)
-        im_fft[mask] = 0
-        im_ifft[
-            im_ifft.shape[0] // 2 - radius : im_ifft.shape[0] // 2 + radius,
-            im_ifft.shape[1] // 2 - radius : im_ifft.shape[1] // 2 + radius,
-        ] = im_fft[
-            center[0] - radius : center[0] + radius,
-            center[1] - radius : center[1] + radius,
-        ]
-        im_ifft = cp.fft.fftshift(im_ifft)
-        im_ifft = cp.fft.ifft2(im_ifft)
-        im_ifft *= np.exp(
-            -1j * cp.angle(im_ifft[im_ifft.shape[0] // 2, im_ifft.shape[1] // 2])
-        )
-        if cont:
-            return im_cont, im_ifft
-        return im_ifft
-
-    def phase_fast_cp(
-        im: cp.ndarray, radius: int = 0, cont: bool = False
-    ) -> cp.ndarray:
-        """Fast phase recovery assuming ideal reference angle
-
-        Args:
-            im (cp.ndarray): Interferogram
-            radius (int, optional): Radius of filter in px. Defaults to 512.
-            return_cont (bool, optionnal): Returns the continuous part of the field. Defaults to False.
-
-        Returns:
-            cp.ndarray: Recovered phase
-        """
-        angle = cp.empty((im.shape[0] // 2, im.shape[1] // 2), dtype=np.float32)
-        tpb = 16
-        bpgx = math.ceil(angle.shape[0] / tpb)
-        bpgy = math.ceil(angle.shape[1] / tpb)
-        if cont:
-            im_ifft, im_cont = im_osc_fast_t_cp(im, radius=radius, cont=True)
-            angle_fast_cp[(bpgx, bpgy), (tpb, tpb)](im_ifft, angle)
-            return angle, im_cont
-        im_ifft = im_osc_fast_t_cp(im, radius=radius, cont=False)
-        angle_fast_cp[(bpgx, bpgy), (tpb, tpb)](im_ifft, angle)
-        return angle
-
-    def contr_fast_cp(im: cp.ndarray) -> cp.ndarray:
-        """Computes the contrast of an interferogram assuming proper alignment
-        i.e minimum fringe size of sqrt(2) pixels
-
-        Args:
-            im (np.ndarray): The interferogram
-
-        Returns:
-            cp.ndarray: The contrast map
-        """
-        im_cont, im_fringe = im_osc_fast_cp(im, cont=True)
-        analytic = cp.abs(im_fringe)
-        cont = cp.abs(im_cont)
-        return 2 * analytic / cont
+# scipy.fft worker threads: -1 uses every CPU core (scipy.fft docs, `workers`)
+FFT_WORKERS = -1
 
 
 def gauss_fit(x, waist, mean) -> Any:
@@ -308,39 +25,6 @@ def gauss_fit(x, waist, mean) -> Any:
     return np.exp(-2 * (x - mean) ** 2 / waist**2)
 
 
-@numba.njit(parallel=True, cache=True, fastmath=True, boundscheck=False)
-def az_avg(image: np.ndarray, center: tuple) -> np.ndarray:
-    """Calculates the azimuthally averaged radial profile.
-
-    Args:
-        image (np.ndarray): The 2D image
-        center (tuple, optional): The [x,y] pixel coordinates used as the center. Defaults to None,
-        which then uses the center of the image (including fractional pixels).
-
-    Returns:
-        np.ndarray: prof the radially averaged profile
-    """
-    # Calculate the indices from the image
-    max_r = max(
-        [
-            np.hypot(center[0], center[1]),
-            np.hypot(center[0] - image.shape[1], center[1]),
-            np.hypot(center[0] - image.shape[1], center[1] - image.shape[0]),
-            np.hypot(center[0], center[1] - image.shape[0]),
-        ]
-    )
-    r = np.arange(1, int(max_r) + 1, 1)
-    prof = np.zeros_like(r, dtype=np.float64)
-    prof_counts = np.zeros_like(r)
-    for i in numba.prange(image.shape[0]):
-        for j in range(image.shape[1]):
-            dist = round(np.hypot(i - center[1], j - center[0]))
-            prof[dist] += image[i, j]
-            prof_counts[dist] += 1
-    prof /= prof_counts
-    return prof
-
-
 @numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
 def angle_fast(x: np.ndarray) -> np.ndarray:
     """Accelerates a smidge angle by using fastmath
@@ -356,21 +40,6 @@ def angle_fast(x: np.ndarray) -> np.ndarray:
         for j in range(x.shape[1]):
             out[i, j] = np.angle(x[i, j])
     return out
-
-
-@numba.njit(fastmath=True, nogil=True, cache=True, parallel=True, boundscheck=False)
-def exp_angle_fast(x: np.ndarray, y: np.ndarray) -> None:
-    """Fast multiplication by exp(-1j*x)
-
-    Args:
-        x (np.ndarray): The complex field
-        y (np.ndarray): the field to multiply
-    Returns:
-        None
-    """
-    for i in numba.prange(x.shape[0]):
-        for j in range(x.shape[1]):
-            x[i, j] *= np.exp(-1j * np.angle(y[i, j]))
 
 
 @numba.njit(fastmath=True, nogil=True, cache=True, parallel=True, boundscheck=False)
@@ -439,14 +108,14 @@ def centre(im, truncate: bool = True) -> tuple:
     return centre_x, centre_y
 
 
-def waist(im, plot=False) -> tuple[int, int]:
+def waist(im, plot=False) -> tuple[float, float]:
     """Fits the waist of the image using gaussian fitting
 
     Args:
         im (np.ndarray): The image to fit
 
     Returns:
-        Tuple(int): The coordinates of the fitted waists.
+        Tuple(float): The fitted waists along x and y.
     """
     out_x = np.sum(im, axis=0)
     out_x = out_x / np.max(out_x)
@@ -466,6 +135,8 @@ def waist(im, plot=False) -> tuple[int, int]:
     waist_y = popty[0]
     perry = np.sqrt(np.diag(pcov))[0]
     if plot:
+        import matplotlib.pyplot as plt
+
         fig, ax = plt.subplots(1, 2)
         ax[0].plot(absc, out_x)
         tex = r"$w_x$"
@@ -510,6 +181,53 @@ def cache(
     return mask
 
 
+def _dc_disk_mask(shape: tuple[int, int], radius: float) -> np.ndarray:
+    """Disk of radius `radius` around DC in an rfft2 spectrum.
+
+    The rfft2 layout has DC at row 0 and the negative row frequencies at the
+    bottom, so the disk is the union of the disks centred on (0, 0) and on the
+    row just past the last one.
+
+    Args:
+        shape (tuple): Shape (rows, columns) of the rfft2 spectrum.
+        radius (float): Radius of the disk in frequency bins.
+
+    Returns:
+        np.ndarray: Boolean mask, True inside the disk.
+    """
+    return np.logical_or(
+        cache(radius, out=True, center=(0, 0), nb_pix=shape),
+        cache(radius, out=True, center=(0, shape[0]), nb_pix=shape),
+    )
+
+
+def _low_pass_decimated(
+    im_fft: np.ndarray, shape: tuple[int, int], radius: float
+) -> np.ndarray:
+    """Low-pass part of an image, sampled at its even pixels.
+
+    Args:
+        im_fft (np.ndarray): rfft2 spectrum of the image, shape
+            (..., Ny, Nx // 2 + 1).
+        shape (tuple): Shape (Ny, Nx) of the image.
+        radius (float): Radius in frequency bins of the disk kept around DC.
+
+    Returns:
+        np.ndarray: Real array of shape (..., Ny // 2, Nx // 2) equal to the
+            low-pass part of the image at pixels (2i, 2j).
+    """
+    ny, nx = shape[0] // 2, shape[1] // 2
+    top = (ny + 1) // 2
+    bottom = ny - top
+    cols = nx // 2 + 1
+    spec = np.empty(im_fft.shape[:-2] + (ny, cols), dtype=im_fft.dtype)
+    spec[..., :top, :] = im_fft[..., :top, :cols]
+    spec[..., top:, :] = im_fft[..., im_fft.shape[-2] - bottom :, :cols]
+    spec *= _dc_disk_mask((ny, cols), radius)
+    scale = ny * nx / (shape[0] * shape[1])
+    return scale * fft.irfft2(spec, s=(ny, nx), workers=FFT_WORKERS)
+
+
 def im_osc(
     im: np.ndarray,
     cont: bool = False,
@@ -519,7 +237,14 @@ def im_osc(
 ) -> tuple:
     """Separates the continuous and oscillating components of an image using
     Fourier filtering.
-    Automatically detects the oscillating component in Fourier space.
+    Automatically detects the oscillating component in Fourier space: the
+    fringe peak must lie outside the disk of radius Ny // 4 around DC.
+
+    For an interferogram I = |E_ref exp(-i k_c.r) + E|^2 with k_c in the
+    upper half of the rfft2 spectrum, the oscillating component is
+    conj(E_ref) * E, with its global phase set to zero at the image centre
+    (Ny // 2, Nx // 2). Needs scikit-image (extra `contrast`), and matplotlib
+    (extra `plot`) for plot=True.
 
     :param np.ndarray im: Description of parameter `im`.
     :param bool cont: Returns or not the continuons component
@@ -528,29 +253,20 @@ def im_osc(
     components
 
     """
+    from skimage import filters, measure, morphology
+    from skimage.segmentation import clear_border, flood
+
     im = im.astype(np.float32)
-    im_fft = pyfftw.interfaces.numpy_fft.rfft2(im)
+    im_fft = fft.rfft2(im, workers=FFT_WORKERS)
     im_fft_orig = im_fft.copy()
-    im_fft_fringe = pyfftw.zeros_aligned((im.shape[0], im.shape[1]), dtype=np.complex64)
-    im_fft_cont = im_fft.copy()
+    im_fft_fringe = np.zeros(im.shape, dtype=np.complex64)
     fft_filt = gaussian_filter(np.abs(im_fft), 1e-3 * im_fft.shape[0])
-    cont_size = im.shape[0] // 4
-    mask_cont = cache(cont_size, out=False, center=(0, 0), nb_pix=im_fft_cont.shape)
-    mask_cont = np.logical_xor(
-        mask_cont,
-        cache(
-            cont_size,
-            out=False,
-            center=(0, im_fft_cont.shape[0]),
-            nb_pix=im_fft_cont.shape,
-        ),
-    )
-    im_fft_cont[np.logical_not(mask_cont)] = 0
-    im_cont = pyfftw.interfaces.numpy_fft.irfft2(im_fft_cont)
+    mask_cont = _dc_disk_mask(im_fft.shape, im.shape[0] // 4)
+    im_cont = fft.irfft2(im_fft * mask_cont, s=im.shape, workers=FFT_WORKERS)
     dbl_gradient = np.log(
         np.abs(np.gradient(fft_filt, axis=0)) + np.abs(np.gradient(fft_filt, axis=1))
     )
-    m_value = np.nanmean(dbl_gradient[dbl_gradient != -np.infty])
+    m_value = np.nanmean(dbl_gradient[dbl_gradient != -np.inf])
     dbl_gradient[mask_cont] = m_value
     dbl_gradient_int = (2**16 * (dbl_gradient / np.nanmax(dbl_gradient))).astype(
         np.uint16
@@ -575,6 +291,7 @@ def im_osc(
     mask_osc = np.zeros(im_fft.shape)
     mask_osc[y, x] = 1
     mask_osc_flood = flood(mask_osc, (y[0] + 1, x[0] + 1), connectivity=1)
+    r_osc = None
     if big:
         # r_osc = min(center_osc)
         r_osc = 1.9 * np.max(
@@ -597,37 +314,10 @@ def im_osc(
     im_fft_fringe[
         :, im_fft.shape[1] // 2 : im_fft_fringe.shape[1] // 2 + im_fft.shape[1] // 2 + 1
     ] = im_fft
-    im_fringe = pyfftw.interfaces.numpy_fft.ifft2(
-        np.fft.fftshift(im_fft_fringe), s=im.shape, axes=(-1, -2)
-    )
+    im_fringe = fft.ifft2(np.fft.fftshift(im_fft_fringe), workers=FFT_WORKERS)
     exp_angle_fast_scalar(im_fringe, im_fringe[im.shape[0] // 2, im.shape[1] // 2])
-    # save FFT wisdom
-    with open("fft.wisdom", "wb") as file:
-        wisdom = pyfftw.export_wisdom()
-        pickle.dump(wisdom, file)
     if plot:
-        fig, ax = plt.subplots(1, 4)
-        im0 = ax[0].imshow(im, cmap="gray")
-        ax[0].set_title("Real space")
-        fig.colorbar(im0, ax=ax[0])
-        im = ax[1].imshow(np.log10(np.abs(im_fft_orig) + 1e-15))
-        fig.colorbar(im, ax=ax[1])
-        ax[1].plot(x, y, color="r", ls="--")
-        if big:
-            circle_big = plt.Circle(
-                (center_osc[1], center_osc[0]), r_osc, color="r", fill=False
-            )
-            ax[1].add_patch(circle_big)
-
-        ax[1].set_title("Fourier space")
-        ax[1].legend(["Oscillating", "Continuous"])
-        im = ax[2].imshow(np.log10(np.abs(im_fft) + 1e-15))
-        fig.colorbar(im, ax=ax[2])
-        ax[2].set_title("Filtered Fourier signal")
-        im = ax[3].imshow(np.angle(im_fringe), cmap="twilight_shifted")
-        fig.colorbar(im, ax=ax[3])
-        ax[3].set_title("Phase of filtered signal")
-        plt.show()
+        _plot_im_osc(im, im_fft_orig, im_fft, im_fringe, (x, y), center_osc, r_osc)
     if cont:
         if return_mask:
             return im_cont, im_fringe, mask_osc_flood, center_osc
@@ -635,6 +325,51 @@ def im_osc(
     if return_mask:
         return im_fringe, mask_osc_flood, center_osc
     return im_fringe
+
+
+def _plot_im_osc(
+    im: np.ndarray,
+    im_fft_orig: np.ndarray,
+    im_fft: np.ndarray,
+    im_fringe: np.ndarray,
+    contour: tuple[np.ndarray, np.ndarray],
+    center_osc: np.ndarray,
+    r_osc: float | None,
+) -> None:
+    """Plots the steps of im_osc.
+
+    Args:
+        im (np.ndarray): The interferogram.
+        im_fft_orig (np.ndarray): Its rfft2 spectrum.
+        im_fft (np.ndarray): The filtered spectrum, fringe peak at the centre.
+        im_fringe (np.ndarray): The recovered field.
+        contour (tuple): (x, y) pixel coordinates of the fringe peak contour.
+        center_osc (np.ndarray): (row, column) of the fringe peak.
+        r_osc (float | None): Radius of the big filter, None when not used.
+    """
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(1, 4)
+    im0 = ax[0].imshow(im, cmap="gray")
+    ax[0].set_title("Real space")
+    fig.colorbar(im0, ax=ax[0])
+    im1 = ax[1].imshow(np.log10(np.abs(im_fft_orig) + 1e-15))
+    fig.colorbar(im1, ax=ax[1])
+    ax[1].plot(*contour, color="r", ls="--", label="Oscillating")
+    if r_osc is not None:
+        circle_big = plt.Circle(
+            (center_osc[1], center_osc[0]), r_osc, color="r", fill=False
+        )
+        ax[1].add_patch(circle_big)
+    ax[1].set_title("Fourier space")
+    ax[1].legend()
+    im2 = ax[2].imshow(np.log10(np.abs(im_fft) + 1e-15))
+    fig.colorbar(im2, ax=ax[2])
+    ax[2].set_title("Filtered Fourier signal")
+    im3 = ax[3].imshow(np.angle(im_fringe), cmap="twilight_shifted")
+    fig.colorbar(im3, ax=ax[3])
+    ax[3].set_title("Phase of filtered signal")
+    plt.show()
 
 
 def contr(im: np.ndarray) -> np.ndarray:
@@ -657,6 +392,8 @@ def phase(
 ) -> np.ndarray:
     """Returns the phase from an interfogram
 
+    Needs scikit-image (extra `contrast`).
+
     Args:
         im (np.ndarray): The interferogram
         plot (bool) : whether to plot something
@@ -664,75 +401,51 @@ def phase(
     Returns:
         np.ndarray: The unwrapped phase
     """
-    im_fringe = im_osc(im, cont=False, plot=plot, big=big)
-    im_phase = restoration.unwrap_phase(np.angle(im_fringe))
+    from skimage.restoration import unwrap_phase
 
-    return im_phase
+    im_fringe = im_osc(im, cont=False, plot=plot, big=big)
+    return unwrap_phase(np.angle(im_fringe))
 
 
 def im_osc_fast(
     im: np.ndarray,
     radius: int = 0,
     cont: bool = False,
-    plans: Any = None,
-    center: tuple = None,
-) -> np.ndarray:
+    center: tuple[int, int] | None = None,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Return the field.
 
     Fast field recovery assuming ideal reference angle i.e minimum fringe
-    size of sqrt(2) pixels.
+    size of sqrt(2) pixels: the fringe peak sits at `center` in the rfft2
+    spectrum. For an interferogram I = |E_ref exp(-i k_c.r) + E|^2 whose
+    carrier k_c points to `center`, the field is conj(E_ref) * E. For a 2D
+    image its global phase is set to zero at the image centre
+    (Ny // 2, Nx // 2).
 
     Args:
-        im (cp.ndarray): Interferogram
-        radius (int, optional): Radius of filter in px. Defaults to 512.
-        return_cont (bool, optionnal): Returns the continuous part of the
-        field.
-        Defaults to False.
-        center (tuple, optionnal): The position of the peak in Fourier domain.
-        Defaults to None.
-        plans (FFTW plan list, optionnal): [plan_fft, plan_ifft] for optional
-        plan caching
+        im (np.ndarray): Interferogram, shape (..., Ny, Nx).
+        radius (int, optional): Radius of the Fourier filter in px.
+            0 selects min(Ny, Nx) // 4. Defaults to 0.
+        cont (bool, optional): Also returns the continuous part of the
+            interferogram. Defaults to False.
+        center (tuple, optional): (row, column) of the fringe peak in the
+            rfft2 spectrum. Defaults to (Ny // 4, Nx // 4).
 
     Returns:
-        np.ndarray: Recovered field
+        np.ndarray: Recovered field, shape (..., Ny, Nx), or
+            (im_cont, field) if cont, where im_cont is the real low-pass part
+            |E_ref|^2 + |E|^2 of the interferogram.
     """
-    if plans is not None:
-        plan_fft, plan_ifft = plans
     if radius == 0:
         radius = min(im.shape[-2:]) // 4
     if center is None:
         center = (im.shape[-2] // 4, im.shape[-1] // 4)
     im_ifft = np.empty(im.shape, dtype=np.complex64)
-    if plans is None:
-        im_fft = pyfftw.interfaces.numpy_fft.rfft2(im)
-    else:
-        im_fft = plan_fft(im)
+    im_fft = fft.rfft2(im, workers=FFT_WORKERS)
     if cont:
         cont_size = int((np.sqrt(2) - 1) * radius)
-        im_ifft_cont = pyfftw.empty_aligned(
-            (im.shape[-2], im.shape[-1] // 2 + 1), dtype=np.complex64
-        )
-        mask_cont = cache(
-            cont_size, out=False, center=(0, 0), nb_pix=im_ifft_cont.shape
-        )
-        mask_cont = np.logical_xor(
-            mask_cont,
-            cache(
-                cont_size,
-                out=False,
-                center=(0, im_ifft_cont.shape[0]),
-                nb_pix=im_ifft_cont.shape,
-            ),
-        )
-        im_ifft_cont[0 : im_ifft_cont.shape[0] // 2, :] = im_fft[
-            0 : im_ifft_cont.shape[0] // 2, 0 : im_ifft_cont.shape[1]
-        ]
-        im_ifft_cont[im_ifft_cont.shape[0] // 2 :, :] = im_fft[
-            im_fft.shape[0] - im_ifft_cont.shape[0] // 2 : im_fft.shape[0],
-            0 : im_ifft_cont.shape[1],
-        ]
-        im_ifft_cont[np.logical_not(mask_cont)] = 0
-        im_cont = pyfftw.interfaces.numpy_fft.irfft2(im_ifft_cont)
+        mask_cont = _dc_disk_mask(im_fft.shape[-2:], cont_size)
+        im_cont = fft.irfft2(im_fft * mask_cont, s=im.shape[-2:], workers=FFT_WORKERS)
     if center is not None:
         offset = (
             -center[0] + im_fft.shape[-2] // 2,
@@ -775,10 +488,7 @@ def im_osc_fast(
     im_ifft[..., radius:-radius, -radius:] = 0
     im_ifft[..., -radius:, radius:-radius] = 0
     im_ifft[..., :radius, radius:-radius] = 0
-    if plans is None:
-        im_ifft = pyfftw.interfaces.numpy_fft.ifft2(im_ifft)
-    else:
-        im_ifft = plan_ifft(im_ifft).copy()
+    im_ifft = fft.ifft2(im_ifft, workers=FFT_WORKERS)
     if im.ndim == 2:
         exp_angle_fast_scalar(
             im_ifft, im_ifft[im_ifft.shape[0] // 2, im_ifft.shape[1] // 2]
@@ -791,68 +501,40 @@ def im_osc_fast(
 def im_osc_fast_t(
     im: np.ndarray,
     radius: int = 0,
-    center: Any = None,
+    center: tuple[int, int] | None = None,
     cont: bool = False,
-    plans: Any = None,
-) -> np.ndarray:
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Return the field.
 
     Fast field recovery assuming ideal reference angle i.e minimum fringe
-    size of sqrt(2) pixels.
+    size of sqrt(2) pixels, see im_osc_fast for the field convention.
 
     Truncated for optimal speed: returns an array with size (Ny//2, Nx//2)
-    since the recovery process has a resolution of 2px.
+    since the recovery process has a resolution of 2px. For even Ny and Nx,
+    element (i, j) is the field at pixel (2i, 2j) of the interferogram.
 
     Args:
-        im (cp.ndarray): Interferogram
-        center (tuple, optional): Center of the field. Defaults to (Ny//4, Nx//4).
-        radius (int, optional): Radius of filter in px. Defaults to 512.
-        cont (bool, optionnal): Returns the continuous part of the field.
-        Defaults to False.
-        plans (FFTW plan list, optionnal): [plan_fft, plan_ifft] for optional
-        plan caching in streaming applications (like for a viewer).
-        Must provide a list of plans for
-        both the rfft and ifft.
+        im (np.ndarray): Interferogram, shape (..., Ny, Nx).
+        radius (int, optional): Radius of the Fourier filter in px.
+            0 selects min(Ny, Nx // 2 + 1) // 2. Defaults to 0.
+        center (tuple, optional): (row, column) of the fringe peak in the
+            rfft2 spectrum. Defaults to (Ny // 4, (Nx // 2 + 1) // 2).
+        cont (bool, optional): Also returns the continuous part of the
+            interferogram. Defaults to False.
 
     Returns:
-        np.ndarray: Recovered field
+        np.ndarray: Recovered field, shape (..., Ny // 2, Nx // 2), or
+            (im_cont, field) if cont, where im_cont is the real low-pass part
+            |E_ref|^2 + |E|^2 on the same grid.
     """
-    if plans is not None:
-        plan_fft, plan_ifft = plans
-    if plans is None:
-        im_fft = pyfftw.interfaces.numpy_fft.rfft2(im)
-    else:
-        im_fft = plan_fft(im)
+    im_fft = fft.rfft2(im, workers=FFT_WORKERS)
     if radius == 0:
         radius = min(im_fft.shape[-2:]) // 2
     if center is None:
         center = (im_fft.shape[-2] // 4, im_fft.shape[-1] // 2)
     if cont:
         cont_size = int((np.sqrt(2) - 1) * radius)
-        im_ifft_cont = pyfftw.empty_aligned(
-            (im.shape[0] // 2, im.shape[1] // 2), dtype=np.complex64
-        )
-        mask_cont = cache(
-            cont_size, out=False, center=(0, 0), nb_pix=im_ifft_cont.shape
-        )
-        mask_cont = np.logical_xor(
-            mask_cont,
-            cache(
-                cont_size,
-                out=False,
-                center=(0, im_ifft_cont.shape[0]),
-                nb_pix=im_ifft_cont.shape,
-            ),
-        )
-        im_ifft_cont[0 : im_ifft_cont.shape[0] // 2, :] = im_fft[
-            0 : im_ifft_cont.shape[0] // 2, 0 : im_ifft_cont.shape[1]
-        ]
-        im_ifft_cont[im_ifft_cont.shape[0] // 2 :, :] = im_fft[
-            im_fft.shape[0] - im_ifft_cont.shape[0] // 2 : im_fft.shape[0],
-            0 : im_ifft_cont.shape[1],
-        ]
-        im_ifft_cont[np.logical_not(mask_cont)] = 0
-        im_cont = pyfftw.interfaces.numpy_fft.ifft2(im_ifft_cont)
+        im_cont = _low_pass_decimated(im_fft, im.shape[-2:], cont_size)
     if center is not None:
         offset = (
             -center[0] + im_fft.shape[-2] // 2,
@@ -870,11 +552,9 @@ def im_osc_fast_t(
         radius=radius,
     )
     im_fft *= mask
-    im_ifft = np.fft.fftshift(im_fft, axes=(-2, -1))
-    if plans is None:
-        im_ifft = pyfftw.interfaces.numpy_fft.ifft2(im_ifft)
-    else:
-        im_ifft = plan_ifft(im_ifft).copy()
+    im_ifft = fft.ifft2(np.fft.fftshift(im_fft, axes=(-2, -1)), workers=FFT_WORKERS)
+    # the inverse FFT on the decimated grid normalises by its own size
+    im_ifft *= im_ifft.shape[-2] * im_ifft.shape[-1] / (im.shape[-2] * im.shape[-1])
     if im.ndim == 2:
         exp_angle_fast_scalar(
             im_ifft, im_ifft[im_ifft.shape[0] // 2, im_ifft.shape[1] // 2]
@@ -884,24 +564,28 @@ def im_osc_fast_t(
     return im_ifft
 
 
-def phase_fast(im: np.ndarray, radius: int = 0, cont: bool = False) -> np.ndarray:
+def phase_fast(
+    im: np.ndarray, radius: int = 0, cont: bool = False
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Fast phase recovery assuming ideal reference angle
 
+    The phase of the field of im_osc_fast (full resolution) in both modes.
+
     Args:
-        im (np.ndarray): Interferogram
-        radius (int, optional): Radius of filter in px. Defaults to a quarter the size of the image.
-        return_cont (bool, optionnal): Returns the continuous part of the field. Defaults to false.
+        im (np.ndarray): 2D interferogram, shape (Ny, Nx).
+        radius (int, optional): Radius of filter in px. 0 selects
+            min(Ny, Nx) // 4. Defaults to 0.
+        cont (bool, optional): Also returns the continuous part of the
+            interferogram. Defaults to False.
 
     Returns:
-        np.ndarray: Recovered phase
+        np.ndarray: Recovered phase (float32, shape (Ny, Nx)), or
+            (phase, im_cont) if cont.
     """
     if cont:
-        im_ifft, im_cont = im_osc_fast_t(im, radius=radius, cont=True)
-        phase = angle_fast(im_ifft)
-        return phase, im_cont
-    im_ifft = im_osc_fast(im, radius=radius, cont=False)
-    phase = angle_fast(im_ifft)
-    return phase
+        im_cont, im_ifft = im_osc_fast(im, radius=radius, cont=True)
+        return angle_fast(im_ifft), im_cont
+    return angle_fast(im_osc_fast(im, radius=radius))
 
 
 def contr_fast(im: np.ndarray) -> np.ndarray:
