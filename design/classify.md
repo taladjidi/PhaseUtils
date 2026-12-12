@@ -1,0 +1,74 @@
+# classify_vortices: native CPU, CUDA, Metal
+
+**Metric.** S = dx*dx + dy*dy, no FMA. CPU, CUDA: float64, exact ties (least
+indices pair first), equal to the reference index for index. Metal: float32
+rounds; near ties may differ. Positions finite with a finite extent, else
+ValueError. Output: VortexClusters(dipoles, members, offsets), CSR, input's
+array type; the cluster statistics take and return that type too.
+
+**CPU** (native/cpu/classify.cpp, ABI 3): implicit k-d trees (leaf 8,
+median split, built on the pool), exact box bounds. Rule 1: tree of the free
+vortices; rounds re-search tied vortices or those whose witness paired; pairs
+sorted, taken in (i, j) order. Rule 2: a tree per sign, R_i = nearest
+opposite. Links: DFS from i pruned at least >= min(R_i, node max R); a node
+with most < R_i and < node min R joins whole (CAS union-find over vortices
+and nodes, least root), spread to members after. No longer O(n^2) with few
+minority vortices. Returns a work counter; partner/round in/out from
+first_round, validated; bad_alloc -> -3.
+
+**Device** (shared_source/classify.h): rule 1 only, one thread per vortex,
+grid as before, {best, accept, sync} passes. Handover to the CPU kernel
+(float64 host copy, from the round left undone): after MOST_PASSES = 8
+passes in all (uniform frames take 5, defect frames 7), when a pass leaves
+more vortices waiting than it pairs (tie lattice), or when a grid cell holds
+over 64 (dense core). Rule 2 runs on the host; the device rule-2 kernels are
+gone.
+
+**Scaffold** (API in kernels/__init__.py): Backend, PACKAGES, backend_of
+(MRO: subclasses), kernels_of (lazy). Backends: xp, fft, to_host, from_host,
+cast, add_at; devices also DIALECT, REAL, DTYPES, launch(function, header,
+shape, inputs, outputs: device.Output(shape, dtype, init, atomic)) over a
+flat C index. device.source (cached) defines the generic words; feature words
+stay in the feature header. Metal: float64/complex128 -> TypeError (cast),
+one init/atomicity a launch, 64-bit add_at on the CPU stream. Features are
+modules (classify.py, vortices.py); backend modules know none.
+
+**Tests.** numpy/cupy: equal to the reference always, tie lattices included
+(kills both mutants). MLX: valid by the rules,
+equal counts/clusters if tie-free. Skewed sets vs dense reference; work guard
+skewed <= 2x uniform at 22k (measured 1.41); tie line 4000 and checkerboard
+150^2 pair by index with <= MOST_PASSES passes; ABI error paths; device
+cluster statistics; scaffold (no device import at load).
+
+**Measured** (ms; bench.py median of 11, public/kernel; all identical; Python
+reference 137 at 22k, 1033 at 100k on M3):
+
+| set | C++ 1t | C++ all | GPU |
+|---|---|---|---|
+| M3 Max, 16 thr, Metal | | | |
+| random 22k | 15.5/14.8 | 3.51/2.84 | 5.69/4.81 |
+| random 100k | 79.8/76.5 | 16.4/13.3 | 16.3/12.4 |
+| defect f99 9.9k | 3.42/3.24 | 1.12/0.89 | 4.66/4.31 |
+| fluid f99 75.7k | 35.1/33.9 | 7.41/6.32 | 7.76/5.90 |
+| Ryzen 3 4100, 8 thr, RTX 3050 | | | |
+| random 22k | 23.1/21.8 | 6.72/5.69 | 7.51/6.49 |
+| random 100k | 129/126 | 33.0/29.2 | 25.9/22.3 |
+
+skew.py (public, min of 3; CPU all threads / GPU), was CPU/Metal before:
+
+| case | M3 CPU | Metal | box CPU | CUDA | was |
+|---|---|---|---|---|---|
+| uniform 22k | 3.94 | 7.02 | 7.25 | 7.80 | 4.2/5.4 |
+| 22k, 2 minority | 3.50 | 5.21 | 6.94 | 8.15 | 279/314 |
+| 100k, 3 minority | 16.8 | 18.6 | 37.3 | 36.2 | 8064/5972 |
+| gauss s30 + 3 out | 3.53 | 4.81 | 6.40 | 7.02 | 68/28 |
+| chain 4000 | 0.37 | 1.70 | 0.61 | 2.31 | 0.24/575 |
+| checker 150^2 | 2.18 | 3.89 | 5.06 | 5.99 | 1.1/72 |
+
+**Cost.** Uniform 100k is slower than round 2 (C++ all 11.3 -> 16.4, Metal
+7.3 -> 16.3, CUDA 11.1 -> 25.9): rule 2 moved to the host. 22k stays < 8 ms.
+
+**Open.** Metal float32 recentring; MLX float64 charges; cupy without a GPU
+skips; warm-up hook; bare indices; allocations inside pool tasks can still
+throw past the C ABI; device rule 2 with node bounds (to win back uniform
+100k); cuda extra pins cupy-cuda13x.

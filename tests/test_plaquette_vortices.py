@@ -62,7 +62,7 @@ def reference(A, threshold):
 
 def launch(A, threshold, capacity=vortices.CAPACITY, half=(HALF_ROWS, HALF_COLS)):
     """Return the kernel's count, and its rows and corners in numpy's order."""
-    count, found, corners = cpu.plaquette_vortices(
+    count, found, corners = vortices.plaquette_vortices(
         A, np.asarray(threshold), *half, capacity
     )
     order = np.lexsort((found[:, vortices.PLAQUETTE], found[:, vortices.PLANE]))
@@ -254,7 +254,7 @@ def test_arguments_out_of_range_raise(shape, threshold, half, capacity):
 def test_a_real_field_is_refused():
     """The kernel takes complex64 or complex128 only."""
     with pytest.raises(TypeError, match="complex64 or complex128"):
-        cpu.plaquette_vortices(np.zeros((4, 4)), np.zeros(1), 1, 1, 1)
+        vortices.plaquette_vortices(np.zeros((4, 4)), np.zeros(1), 1, 1, 1)
 
 
 def test_the_thread_count_is_settable_and_bounded():

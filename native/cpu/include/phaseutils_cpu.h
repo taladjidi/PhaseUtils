@@ -9,7 +9,7 @@
 /* Raised with any change to the exports, a function added included;
    PhaseUtils/_native.py's ABI_VERSIONS["cpu"] holds the same number and
    refuses any other. */
-#define PHASEUTILS_CPU_ABI_VERSION 1
+#define PHASEUTILS_CPU_ABI_VERSION 3
 
 #if defined(__GNUC__)
 #define PHASEUTILS_CPU_API __attribute__((visibility("default")))
@@ -21,6 +21,7 @@
 #define PHASEUTILS_CPU_OK 0
 #define PHASEUTILS_CPU_NO_THREADS (-1)   /* the pool could not start: nothing ran */
 #define PHASEUTILS_CPU_BAD_ARGUMENT (-2) /* a null array or a bad size */
+#define PHASEUTILS_CPU_NO_MEMORY (-3)    /* an allocation failed: nothing was written */
 
 #ifdef __cplusplus
 extern "C" {
@@ -63,6 +64,26 @@ PHASEUTILS_CPU_API int phaseutils_cpu_plaquette_vortices_c128(
     size_t cols, size_t half_rows, size_t half_cols, int32_t *found,
     double *corners, size_t capacity, size_t *count);
 
+/* classify_vortices (PhaseUtils/vortices.py): Reeves et al.'s rules
+   (arXiv:1209.5824) on n vortices, positions (x, y) interleaved binary64,
+   finite, sign each -1, 0 or +1. Distances are compared as dx dx + dy dy in
+   binary64, rounded at each operation (no fused multiply-add). Rule 1, round
+   after round until one pairs none: vortices of opposite signs, each at the
+   other's least distance to a vortex left, pair, those of the round in
+   (i, j) order, each vortex once. Rule 2, over those left: two of one sign
+   closer than either is to one of the other are linked. partner and round
+   come in with the dipoles of rounds 0 to first_round - 1 (a device's,
+   kernels/classify.py), each vortex's partner and the round that paired it,
+   or -1 and -1; rule 1 goes on from round first_round and writes its
+   dipoles there too. root gets the least index of each vortex's cluster
+   (its connected set of links), or -1 in a dipole. The searches run on k-d
+   trees: their time follows from n and the positions, not from the box.
+   *work, unless work is null, gets the tree nodes opened and the distances
+   computed (tests/test_classify_vortices.py bounds it). n <= INT32_MAX;
+   first_round >= 0. */
+PHASEUTILS_CPU_API int phaseutils_cpu_classify_vortices(
+    const double *positions, const int8_t *sign, size_t n, int32_t first_round,
+    int32_t *partner, int32_t *round, int32_t *root, uint64_t *work);
 #ifdef __cplusplus
 }
 #endif

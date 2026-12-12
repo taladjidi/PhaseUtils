@@ -7,7 +7,7 @@ endif()
 set(PHASEUTILS_CPU_FP_FLAGS -ffp-contract=off -fno-math-errno)
 set(PHASEUTILS_CPU_WARNINGS -Wall -Wextra -Wpedantic)
 
-add_library(phaseutils_cpu SHARED abi.cpp pool.cpp vortices.cpp)
+add_library(phaseutils_cpu SHARED abi.cpp classify.cpp pool.cpp vortices.cpp)
 find_package(Threads REQUIRED)
 target_include_directories(phaseutils_cpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(phaseutils_cpu PRIVATE ${PHASEUTILS_CPU_FP_FLAGS} ${PHASEUTILS_CPU_WARNINGS})

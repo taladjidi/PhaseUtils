@@ -10,12 +10,18 @@ the ``(capacity, COLUMNS)`` int32 list, and each row's ``CORNERS`` field values
 at the field's width, in the plaquette's path order, in no order.
 PhaseUtils/vortices.py (detect_vortices) builds the thresholds and runs again
 with room for every one when the count passes the capacity
-(NLSE 2c34fb64 NLSE/kernels/vortices.py).
+(NLSE 2c34fb64 NLSE/kernels/vortices.py). Here it runs on libphaseutils_cpu.
 
-Nothing here imports a device library.
+Nothing here imports a device library; the CPU library is loaded on first use.
 """
 
+import ctypes
+import functools
 import math
+
+import numpy as np
+
+from . import Backend, kernels_of
 
 # Columns of the list: the plane's flat index in the stack, the plaquette's
 # first corner r cols + c within the plane, and the winding (+1 or -1 but for
@@ -78,3 +84,80 @@ def stack_shape(A, threshold, half_rows: int, half_cols: int, capacity: int) -> 
         raise ValueError(f"a capacity of 1 to {LIMIT}, not {capacity}")
     else:
         return planes, rows, cols
+
+
+@functools.cache
+def native(dtype: np.dtype):
+    """Return libphaseutils_cpu's plaquette_vortices for a complex64 or complex128 field.
+
+    Raises:
+        TypeError: For another dtype.
+    """
+    suffix = {np.dtype(np.complex64): "c64", np.dtype(np.complex128): "c128"}.get(
+        np.dtype(dtype)
+    )
+    if suffix is None:
+        raise TypeError(
+            f"plaquette_vortices takes a complex64 or complex128 field, not {dtype}"
+        )
+    pointer, size = ctypes.c_void_p, ctypes.c_size_t
+    # field, threshold, planes, rows, cols, half_rows, half_cols, found,
+    # corners, capacity, count (phaseutils_cpu.h).
+    return kernels_of(Backend.CPU).bind(
+        f"phaseutils_cpu_plaquette_vortices_{suffix}",
+        pointer,
+        pointer,
+        *(size,) * 5,
+        pointer,
+        pointer,
+        size,
+        pointer,
+    )
+
+
+def plaquette_vortices(
+    A: np.ndarray, threshold: np.ndarray, half_rows: int, half_cols: int, capacity: int
+) -> tuple[int, np.ndarray, np.ndarray]:
+    """Return the windings of A's plaquettes its box mask keeps, on the CPU.
+
+    One pass over the stack on libphaseutils_cpu's pool; each task takes its
+    slots in the list once per few hundred windings.
+
+    Args:
+        A (np.ndarray): The field, ``(*planes, rows, cols)``, complex64 or complex128.
+        threshold (np.ndarray): One box threshold per plane, float64.
+        half_rows (int): Half the box's rows.
+        half_cols (int): Half the box's columns.
+        capacity (int): Rows of the list.
+
+    Returns:
+        tuple: The true count, and the list's first ``min(count, capacity)``
+            rows, ``(n, COLUMNS)`` int32, with their corners, ``(n, 4)`` at
+            A's width.
+
+    Raises:
+        TypeError: If A is not complex64 or complex128.
+    """
+    kernel = native(np.dtype(A.dtype))
+    planes, rows, cols = stack_shape(A, threshold, half_rows, half_cols, capacity)
+    A = np.ascontiguousarray(A)
+    threshold = np.ascontiguousarray(threshold, dtype=np.float64)
+    found = np.empty((capacity, COLUMNS), dtype=np.int32)
+    corners = np.empty((capacity, CORNERS), dtype=A.dtype)
+    count = ctypes.c_size_t()
+    status = kernel(
+        A.ctypes.data,
+        threshold.ctypes.data,
+        planes,
+        rows,
+        cols,
+        half_rows,
+        half_cols,
+        found.ctypes.data,
+        corners.ctypes.data,
+        capacity,
+        ctypes.byref(count),
+    )
+    kernels_of(Backend.CPU).check(status, "plaquette_vortices")
+    kept = min(count.value, capacity)
+    return count.value, found[:kept], corners[:kept]

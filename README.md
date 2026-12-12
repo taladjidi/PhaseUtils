@@ -78,8 +78,11 @@ Once we have detected vortices, one interesting observable to compute is how the
 - Any pair of same sign vortices that are closer to each other than either is to an opposite sign vortices are put in the same cluster 
 (see [this paper](https://journals.aps.org/prl/abstract/10.1103/PhysRevLett.112.145301) for more details).
 
-`classify_vortices(positions, charges)` applies the first rule with a k-d tree: the opposite-sign mutual nearest neighbours leave as dipoles, and this is repeated until no dipole is left; ties go to the lowest indices.\
-Then two same-sign vortices of the rest are linked when they are closer to each other than either is to an opposite-sign vortex, and the clusters are the connected components of these links, found with `scipy.sparse.csgraph.connected_components`.
+`classify_vortices(positions, charges)` applies the first rule: the opposite-sign mutual nearest neighbours leave as dipoles, and this is repeated until no dipole is left; ties go to the lowest indices.\
+Then two same-sign vortices of the rest are linked when they are closer to each other than either is to an opposite-sign vortex, and the clusters are the connected sets of these links.\
+It runs where the arrays are: C++ k-d trees (`native/cpu`) for numpy; for cupy and MLX the first rule's rounds run in CUDA or Metal, a tie lattice's or a dense core's on the CPU, and the second rule on the CPU. It returns arrays of the same kind: `dipoles`, an `(m, 2)` array of index pairs, and the clusters flat, as `members` and `offsets` (cluster `c` is `members[offsets[c]:offsets[c + 1]]`, its size `np.diff(offsets)[c]`).
+The CPU and CUDA compare distances as `dx * dx + dy * dy` in float64 and agree index for index; Metal has no float64, so it compares them in float32, where near ties may pair otherwise.
+`cluster_histogram(offsets)`, `cluster_barycenters(positions, members, offsets)` and `cluster_radii(positions, members, offsets, barycenters)` take the flat clusters, numpy, cupy or MLX, and return arrays of the same kind.
 
 ### Examples and tests
 

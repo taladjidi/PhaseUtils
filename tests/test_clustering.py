@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 import pytest
+from classify_reference import groups
 
 from PhaseUtils.velocity import ck
 from PhaseUtils.vortices import (
@@ -37,9 +38,15 @@ def brute_dipoles(xs, ys, q):
     while True:
         pairs = []
         for i in alive:
-            d, j = min(
-                (math.hypot(xs[i] - xs[k], ys[i] - ys[k]), k) for k in alive if k != i
-            ) if len(alive) > 1 else (math.inf, -1)
+            d, j = (
+                min(
+                    (math.hypot(xs[i] - xs[k], ys[i] - ys[k]), k)
+                    for k in alive
+                    if k != i
+                )
+                if len(alive) > 1
+                else (math.inf, -1)
+            )
             if j > i and q[i] != q[j]:
                 d2, j2 = min(
                     (math.hypot(xs[j] - xs[k], ys[j] - ys[k]), k)
@@ -56,8 +63,14 @@ def brute_dipoles(xs, ys, q):
 
 
 def classify(vortices):
-    """Return classify_vortices' dipoles and clusters of (x, y, charge) rows."""
+    """Return classify_vortices of (x, y, charge) rows."""
     return classify_vortices(vortices[:, :2], vortices[:, 2])
+
+
+def dipoles_and_clusters(vortices):
+    """Return the dipoles and the clusters, one index array each, of (x, y, charge) rows."""
+    found = classify(vortices)
+    return found.dipoles, groups(found.members, found.offsets)
 
 
 def root(parent, i):
@@ -96,7 +109,7 @@ def test_two_round_dipoles():
         ],
         dtype=np.float64,
     )
-    dipoles, clusters = classify(vortices)
+    dipoles, clusters = dipoles_and_clusters(vortices)
     assert as_sets(dipoles) == {frozenset({0, 1}), frozenset({2, 3})}
     assert as_sets(clusters) == {frozenset({4, 5}), frozenset({6, 7})}
 
@@ -110,7 +123,7 @@ def test_matches_brute_force():
         xs, ys, q = vortices[:, 0], vortices[:, 1], vortices[:, 2]
         found, alive = brute_dipoles(xs, ys, q)
         expected = brute_clusters(xs, ys, q, alive)
-        dipoles, clusters = classify(vortices)
+        dipoles, clusters = dipoles_and_clusters(vortices)
         assert as_sets(dipoles) == as_sets(found), seed
         assert as_sets(clusters) == as_sets(expected), seed
 
@@ -121,12 +134,12 @@ def test_small_and_single_sign():
         vortices = np.empty((n, 3), dtype=np.float64)
         vortices[:, :2] = rng.random((n, 2))
         vortices[:, 2] = [1.0, -1.0, 1.0][:n]
-        dipoles, clusters = classify(vortices)
+        dipoles, clusters = dipoles_and_clusters(vortices)
         members = [int(i) for g in [*dipoles, *clusters] for i in g]
         assert sorted(members) == list(range(n))
     vortices = np.ones((10, 3), dtype=np.float64)
     vortices[:, :2] = rng.random((10, 2))
-    dipoles, clusters = classify(vortices)
+    dipoles, clusters = dipoles_and_clusters(vortices)
     assert len(dipoles) == 0
     assert as_sets(clusters) == {frozenset(range(10))}
 
@@ -158,7 +171,7 @@ def test_ties_alternating_square():
     vortices = np.array(
         [[0, 0, 1], [1, 1, 1], [1, 0, -1], [0, 1, -1]], dtype=np.float64
     )
-    dipoles, clusters = classify(vortices)
+    dipoles, clusters = dipoles_and_clusters(vortices)
     assert as_sets(dipoles) == {frozenset({0, 2}), frozenset({1, 3})}
     assert len(clusters) == 0
 
@@ -167,7 +180,7 @@ def test_tie_between_rules():
     vortices = np.array(
         [[0, 0, 1], [0, 5, 1], [-5, 0, -1], [-5, 1, -1]], dtype=np.float64
     )
-    dipoles, clusters = classify(vortices)
+    dipoles, clusters = dipoles_and_clusters(vortices)
     assert len(dipoles) == 0
     assert as_sets(clusters) == {frozenset({0}), frozenset({1}), frozenset({2, 3})}
 
@@ -182,35 +195,101 @@ def test_equal_size_clusters_through_barycenters():
     vortices = np.array(
         [[0, 0, 1], [1, 0, 1], [100, 100, -1], [101, 100, -1]], dtype=np.float64
     )
-    dipoles, clusters = classify(vortices)
-    assert len(dipoles) == 0
-    assert [c.tolist() for c in sorted(clusters, key=min)] == [[0, 1], [2, 3]]
-    order = sorted(clusters, key=min)
-    barys = cluster_barycenters(vortices, order)
+    found = classify(vortices)
+    assert len(found.dipoles) == 0
+    assert [c.tolist() for c in groups(found.members, found.offsets)] == [
+        [0, 1],
+        [2, 3],
+    ]
+    barys = cluster_barycenters(vortices, found.members, found.offsets)
     assert barys.tolist() == [[0.5, 0.0], [100.5, 100.0]]
-    assert cluster_radii(vortices, order, barys).tolist() == [0.5, 0.5]
-    hist, edges = cluster_histogram(clusters)
+    radii = cluster_radii(vortices, found.members, found.offsets, barys)
+    assert radii.tolist() == [0.5, 0.5]
+    hist, edges = cluster_histogram(found.offsets)
     assert hist.tolist() == [0, 2]
     assert edges.tolist() == [0.5, 1.5, 2.5]
 
 
 def test_one_cluster_through_barycenters():
     vortices = np.array([[x, 0, 1] for x in range(4)], dtype=np.float64)
-    _, clusters = classify(vortices)
-    assert [c.tolist() for c in clusters] == [[0, 1, 2, 3]]
-    barys = cluster_barycenters(vortices, clusters)
+    found = classify(vortices)
+    assert [c.tolist() for c in groups(found.members, found.offsets)] == [[0, 1, 2, 3]]
+    barys = cluster_barycenters(vortices, found.members, found.offsets)
     assert barys.tolist() == [[1.5, 0.0]]
     # mean distance to the barycenter: (1.5 + 0.5 + 0.5 + 1.5) / 4
-    assert cluster_radii(vortices, clusters, barys).tolist() == [1.0]
-    assert cluster_histogram(clusters)[0].tolist() == [0, 0, 0, 1]
+    radii = cluster_radii(vortices, found.members, found.offsets, barys)
+    assert radii.tolist() == [1.0]
+    assert cluster_histogram(found.offsets)[0].tolist() == [0, 0, 0, 1]
 
 
-def test_no_vortex():
-    vortices = np.empty((0, 3), dtype=np.float64)
-    dipoles, clusters = classify(vortices)
-    assert dipoles.shape == (0, 2)
-    assert clusters == ()
-    hist, edges = cluster_histogram(clusters)
+NO_CLUSTER_FRAMES = {
+    "empty": np.empty((0, 3), dtype=np.float64),
+    "one_dipole": np.array([[0, 0, 1], [1, 0, -1]], dtype=np.float64),
+}
+
+
+def to_backend(a, library: str):
+    """Return a numpy array as an array of the library (floats as float32 on MLX)."""
+    return a if library == "numpy" else device_array(a, library)
+
+
+def is_of_backend(a, library: str) -> bool:
+    return (
+        type(a).__module__.split(".")[0]
+        == {"numpy": "numpy", "mlx": "mlx", "cupy": "cupy"}[library]
+    )
+
+
+@pytest.mark.parametrize("frame", NO_CLUSTER_FRAMES)
+def test_no_cluster(backend, frame):
+    vortices = to_backend(NO_CLUSTER_FRAMES[frame], backend)
+    found = classify(vortices)
+    assert found.dipoles.shape == (len(vortices) // 2, 2)
+    assert found.members.shape == (0,)
+    assert found.offsets.tolist() == [0]
+    hist, edges = cluster_histogram(found.offsets)
     assert hist.size == 0
     assert edges.tolist() == [0.5]
-    assert cluster_barycenters(vortices, clusters).shape == (0, 2)
+    barys = cluster_barycenters(vortices[:, :2], found.members, found.offsets)
+    radii = cluster_radii(vortices[:, :2], found.members, found.offsets, barys)
+    assert barys.shape == (0, 2)
+    assert radii.shape == (0,)
+    assert is_of_backend(barys, backend)
+    assert is_of_backend(radii, backend)
+
+
+def device_array(a, library: str):
+    """Return a numpy array on MLX (floats as float32) or cupy."""
+    match library:
+        case "mlx":
+            mx = pytest.importorskip("mlx.core")
+            return mx.array(a.astype(np.float32) if a.dtype.kind == "f" else a)
+        case _:
+            cp = pytest.importorskip("cupy")
+            return cp.asarray(a)
+
+
+@pytest.mark.parametrize("library", ["mlx", "cupy"])
+def test_cluster_statistics_stay_on_the_device(library):
+    """The statistics of device arrays are device arrays, numpy's values within float32."""
+    rng = np.random.default_rng(0)
+    vortices = np.column_stack(
+        [rng.random((N_VORTICES * 4, 2)) * 50, rng.choice([-1, 1], N_VORTICES * 4)]
+    ).astype(np.float32)
+    found = classify_vortices(vortices[:, :2], vortices[:, 2])
+    on = [device_array(a, library) for a in (vortices, found.members, found.offsets)]
+    kind = type(on[0])
+    want_barys = cluster_barycenters(vortices, found.members, found.offsets)
+    barys = cluster_barycenters(*on)
+    radii = cluster_radii(*on, barys)
+    hist, edges = cluster_histogram(on[2])
+    assert all(type(a) is kind for a in (barys, radii, hist, edges))
+    host = np.asarray if library == "mlx" else __import__("cupy").asnumpy
+    np.testing.assert_allclose(host(barys), want_barys, rtol=1e-5)
+    np.testing.assert_allclose(
+        host(radii),
+        cluster_radii(vortices, found.members, found.offsets, want_barys),
+        rtol=1e-5,
+    )
+    for got, want in zip((hist, edges), cluster_histogram(found.offsets), strict=True):
+        np.testing.assert_array_equal(host(got), want)

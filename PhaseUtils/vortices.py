@@ -10,34 +10,22 @@ functions measure them. From NLSE 2c34fb64 NLSE/vortices.py, its grid taken as
 a spacing and an origin rather than from a solver.
 """
 
+from types import ModuleType
 from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.sparse import coo_array
-from scipy.sparse.csgraph import connected_components
-from scipy.spatial import KDTree
 
-from .kernels import cpu, vortices
+from . import kernels
+from .kernels import Backend, classify, vortices
 
 # The grid axes of a plane: the field's last two, (rows, columns) = (y, x).
 PLANE_AXES = 2
 # Where a plaquette whose interpolant has no usable zero puts its vortex: its
 # centre, in cells from its first corner.
 CENTRE = 0.5
-# How far past a k-d tree's distance the exact one may lie, relative: the
-# tree and np.hypot round differently by a few ulps. Only widens the set of
-# candidates the exact distances are taken over.
-TREE_SLACK = 1e-9
 # The mask box's least half-side, in cells: a box of 2 x 2 points.
 LEAST_HALF_BOX = 1
-# Vortices a k-d tree query is asked for: the source itself, when it is in
-# the tree, and its nearest.
-NEIGHBOURS = 2
-# Indices in a dipole or a link.
-PAIR = 2
-# A charge's two signs, in the order rule 2 takes them.
-SIGNS = (1, -1)
 # The size bins of cluster_histogram are centred on the integers: half a
 # vortex on each side.
 HALF_BIN = 0.5
@@ -65,16 +53,23 @@ class Vortices(NamedTuple):
 class VortexClusters(NamedTuple):
     """One plane's vortices sorted by the two rules of Reeves et al.
 
+    The clusters are flat, as a sparse matrix's rows: cluster c is
+    ``members[offsets[c]:offsets[c + 1]]``, and ``np.diff(offsets)`` their
+    sizes. All three are arrays of the positions' backend.
+
     Attributes:
         dipoles (np.ndarray): ``(m, 2)`` int64 index pairs ``i < j``, in the
             order rule 1 found them.
-        clusters (tuple): The vortices in no dipole, as int64 index arrays, one
-            per cluster, a free vortex a cluster of one; each sorted, and
-            ordered by their first index.
+        members (np.ndarray): ``(k,)`` int64, the vortices in no dipole, by
+            cluster, a free vortex a cluster of one; each cluster sorted, and
+            the clusters ordered by their first index.
+        offsets (np.ndarray): ``(clusters + 1,)`` int64, where each cluster
+            starts in members, then ``k``.
     """
 
     dipoles: np.ndarray
-    clusters: tuple
+    members: np.ndarray
+    offsets: np.ndarray
 
 
 def _box_half_widths(
@@ -169,12 +164,12 @@ def _vortex_list(A, threshold, half_rows: int, half_cols: int, capacity: int):
     Returns:
         tuple: The ``(n, COLUMNS)`` int32 list and the ``(n, CORNERS)`` corners.
     """
-    count, found, corners = cpu.plaquette_vortices(
+    count, found, corners = vortices.plaquette_vortices(
         A, threshold, half_rows, half_cols, capacity
     )
     if count <= capacity:
         return found, corners
-    return cpu.plaquette_vortices(A, threshold, half_rows, half_cols, count)[1:]
+    return vortices.plaquette_vortices(A, threshold, half_rows, half_cols, count)[1:]
 
 
 def detect_vortices(
@@ -247,154 +242,30 @@ def detect_vortices(
     )
 
 
-def _distances(positions: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.ndarray:
-    """Return the distances of pairs (i, j): the one formula every rule compares."""
-    return np.hypot(
-        positions[i, 0] - positions[j, 0], positions[i, 1] - positions[j, 1]
-    )
-
-
-def _within(p, tree: KDTree, sources, targets, reach):
-    """Return the pairs (source, another target) within each source's reach.
+def _vortex_clusters(
+    partner: np.ndarray, rounds: np.ndarray, root: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the dipoles, and the clusters' members and offsets (VortexClusters).
 
     Args:
-        p (np.ndarray): ``(n, 2)`` positions.
-        tree (KDTree): The tree of ``p[targets]``.
-        sources (np.ndarray): Indices searched from.
-        targets (np.ndarray): The tree's indices.
-        reach (np.ndarray): Each source's radius; TREE_SLACK is added.
+        partner (np.ndarray): Each vortex's dipole partner, or -1.
+        rounds (np.ndarray): The round of rule 1 that paired it, or -1.
+        root (np.ndarray): Its cluster's least index, or -1 in a dipole.
 
     Returns:
-        tuple: The pairs' i (a source) and j (a target), ``i != j``.
+        tuple: ``(m, 2)`` int64 dipoles by round, then first index; the
+            vortices in no dipole, int64, by cluster then index; and the int64
+            offsets of the clusters in them, then their count.
     """
-    balls = tree.query_ball_point(p[sources], reach * (1 + TREE_SLACK))
-    i = np.repeat(sources, [len(ball) for ball in balls])
-    members = np.fromiter((m for ball in balls for m in ball), np.int64, len(i))
-    j = targets[members]
-    return i[i != j], j[i != j]
-
-
-def _nearest(p: np.ndarray, sources: np.ndarray, targets: np.ndarray):
-    """Return each source's distance to its nearest other target, and the pairs.
-
-    Args:
-        p (np.ndarray): ``(n, 2)`` positions.
-        sources (np.ndarray): Indices searched from.
-        targets (np.ndarray): Indices searched; they may hold the sources.
-
-    Returns:
-        tuple: ``(n,)`` distances, inf off the sources and where there is no
-            other target; and the candidate pairs' i, j and distance.
-    """
-    nearest = np.full(len(p), np.inf)
-    if len(sources) == 0 or len(targets) == 0:
-        empty = np.empty(0, dtype=np.int64)
-        return nearest, (empty, empty, np.empty(0))
-    tree = KDTree(p[targets])
-    # The farthest of the neighbours found: past the source itself where it is
-    # a target (a missing neighbour comes back at inf).
-    near = tree.query(p[sources], k=NEIGHBOURS)[0]
-    reach = np.where(np.isfinite(near), near, 0).max(axis=1)
-    i, j = _within(p, tree, sources, targets, reach)
-    d = _distances(p, i, j)
-    np.minimum.at(nearest, i, d)
-    return nearest, (i, j, d)
-
-
-def _mutual_opposite_pairs(positions: np.ndarray, signs: np.ndarray) -> np.ndarray:
-    """Return rule 1's pairs: opposite signs, each at the other's nearest distance.
-
-    A vortex's nearest neighbours are all those at its least distance, so a
-    tie does not hide an opposite-sign partner behind a same-sign one. Where
-    a vortex has several such partners, the pairs are taken in (i, j) order,
-    each vortex once: the lowest indices win.
-
-    Args:
-        positions (np.ndarray): ``(n, 2)`` positions.
-        signs (np.ndarray): ``(n,)`` signs of the charges.
-
-    Returns:
-        np.ndarray: ``(m, 2)`` int64 local index pairs ``i < j``.
-    """
-    everyone = np.arange(len(signs))
-    nearest, (i, j, d) = _nearest(positions, everyone, everyone)
-    tied = (i < j) & (d == nearest[i]) & (d == nearest[j]) & (signs[i] * signs[j] < 0)
-    i, j = i[tied], j[tied]
-    order = np.lexsort((j, i))
-    used = np.zeros(len(signs), dtype=bool)
-    pairs = []
-    for a, b in zip(i[order].tolist(), j[order].tolist(), strict=True):
-        if not (used[a] or used[b]):
-            used[a] = used[b] = True
-            pairs.append((a, b))
-    return np.array(pairs, dtype=np.int64).reshape(-1, PAIR)
-
-
-def _dipoles(positions: np.ndarray, signs: np.ndarray):
-    """Return rule 1's dipoles, repeated until it finds none, and those left.
-
-    Args:
-        positions (np.ndarray): ``(n, 2)`` positions.
-        signs (np.ndarray): ``(n,)`` signs of the charges.
-
-    Returns:
-        tuple: ``(m, 2)`` int64 index pairs in the order found, and the
-            indices in no dipole.
-    """
-    alive = np.arange(len(signs))
-    dipoles = [np.empty((0, PAIR), dtype=np.int64)]
-    pairs = _mutual_opposite_pairs(positions, signs)
-    while len(pairs):
-        dipoles.append(alive[pairs])
-        alive = np.delete(alive, pairs.ravel())
-        pairs = _mutual_opposite_pairs(positions[alive], signs[alive])
-    return np.concatenate(dipoles), alive
-
-
-def _same_sign_links(p: np.ndarray, signs: np.ndarray) -> np.ndarray:
-    """Return rule 2's links: same-sign pairs closer than either's opposite.
-
-    Args:
-        p (np.ndarray): ``(n, 2)`` positions of the vortices in no dipole.
-        signs (np.ndarray): ``(n,)`` signs of their charges.
-
-    Returns:
-        np.ndarray: ``(m, 2)`` int64 index pairs ``i < j``.
-    """
-    links = [np.empty((0, PAIR), dtype=np.int64)]
-    for sign in SIGNS:
-        own, other = np.flatnonzero(signs == sign), np.flatnonzero(signs == -sign)
-        if len(own) == 0:
-            continue
-        if len(other) == 0:
-            # None of the other sign is left: one cluster holds them all.
-            links.append(np.stack((own[:-1], own[1:]), axis=1))
-            continue
-        opposite = _nearest(p, own, other)[0]
-        i, j = _within(p, KDTree(p[own]), own, own, opposite[own])
-        linked = (i < j) & (_distances(p, i, j) < np.minimum(opposite[i], opposite[j]))
-        links.append(np.stack((i[linked], j[linked]), axis=1))
-    return np.concatenate(links)
-
-
-def _clusters(links: np.ndarray, alive: np.ndarray) -> tuple:
-    """Return the connected sets of links, as sorted arrays of ``alive``'s indices.
-
-    Args:
-        links (np.ndarray): ``(m, 2)`` pairs, as positions in ``alive``.
-        alive (np.ndarray): The vortices in no dipole, sorted.
-
-    Returns:
-        tuple: One int64 array per cluster, ordered by their first index.
-    """
-    if len(alive) == 0:
-        return ()
-    graph = coo_array(
-        (np.ones(len(links)), (links[:, 0], links[:, 1])),
-        shape=(len(alive), len(alive)),
-    )
-    count, label = connected_components(graph, directed=False)
-    return tuple(sorted((alive[label == c] for c in range(count)), key=lambda m: m[0]))
+    first = np.flatnonzero(partner > np.arange(len(partner)))
+    first = first[np.argsort(rounds[first], kind="stable")]
+    dipoles = np.stack((first, partner[first].astype(np.int64)), axis=1)
+    alone = np.flatnonzero(partner < 0)
+    order = np.argsort(root[alone], kind="stable")
+    members, roots = alone[order], root[alone][order]
+    # Roots are indices, never -1: the first member always starts a cluster.
+    starts = np.flatnonzero(np.diff(roots, prepend=-1))
+    return dipoles, members, np.append(starts, len(members))
 
 
 def classify_vortices(positions: ArrayLike, charges: ArrayLike) -> VortexClusters:
@@ -404,45 +275,84 @@ def classify_vortices(positions: ArrayLike, charges: ArrayLike) -> VortexCluster
     other's nearest form a dipole and leave. Rule 2, on those left: two
     same-sign vortices closer to each other than either is to an
     opposite-sign one are linked, and a cluster is a connected set of links.
-    Distances are Euclidean (no periodic images), all from one formula; a
-    vortex's nearest neighbours are all those at its least distance; where it
-    has several opposite-sign ones, the lowest indices pair first; a
-    same-sign pair as far apart as one of them is from an opposite-sign vortex
-    is not linked.
+    Distances are Euclidean (no periodic images), compared as ``dx * dx + dy
+    * dy`` in float64 on every backend, bit for bit; a vortex's nearest
+    neighbours are all those at its least distance; where it has several
+    opposite-sign ones, the lowest indices pair first; a same-sign pair as
+    far apart as one of them is from an opposite-sign vortex is not linked.
+    It runs where the positions are: libphaseutils_cpu for numpy (or a
+    list), the GPU for cupy and MLX, which return their own arrays.
 
     Args:
-        positions (np.ndarray): ``(n, 2)`` positions, as ``Vortices.positions``
-            of one plane.
-        charges (np.ndarray): ``(n,)`` charges; only their signs count.
+        positions (ArrayLike): ``(n, 2)`` positions, as ``Vortices.positions``
+            of one plane: numpy (or anything numpy takes, flattened to pairs),
+            cupy, or MLX (float32, or float64, which MLX holds on the CPU).
+        charges (ArrayLike): ``(n,)`` charges, on the positions' device or
+            the host; only their signs count.
 
     Returns:
-        VortexClusters: The dipoles and the clusters, as indices into the
-            inputs.
+        VortexClusters: The dipoles, and the clusters' members and offsets, as
+            indices into the inputs, arrays of the positions' backend.
+
+    Raises:
+        ValueError: If a position is not finite (or the positions span more
+            than float64 holds), or the shapes do not fit.
+        TypeError: If the charges are on another device than the positions,
+            or the positions are not an array numpy, cupy or MLX knows.
     """
-    positions = np.asarray(positions, dtype=np.float64).reshape(-1, PLANE_AXES)
-    signs = np.sign(np.asarray(charges))
-    dipoles, alive = _dipoles(positions, signs)
-    links = _same_sign_links(positions[alive], signs[alive])
-    return VortexClusters(dipoles, _clusters(links, alive))
+    backend = kernels.find_backend(positions)
+    if backend in (None, Backend.CPU):
+        positions = np.asarray(positions, dtype=np.float64).reshape(-1, PLANE_AXES)
+        backend = Backend.CPU
+    dev = kernels.kernels_of(backend)
+    held = kernels.find_backend(charges)
+    if held is backend:
+        on_device = charges
+    elif held in (Backend.CUDA, Backend.METAL):
+        raise TypeError(
+            f"charges on {held.value}, positions on {backend.value}: put them on "
+            "one device"
+        )
+    else:
+        on_device = dev.from_host(np.asarray(charges).reshape(-1))
+    found = classify.classify_vortices(positions, on_device)
+    return VortexClusters(*(dev.from_host(a) for a in _vortex_clusters(*found)))
 
 
-def cluster_histogram(clusters: list, plot: bool = False) -> tuple:
-    """Returns a histogram of the number of members in the clusters
+def _backend(*arrays) -> tuple:
+    """Return the kernels module of the first array's backend, and the arrays.
+
+    numpy's for a list, whose arrays are then numpy's.
+    """
+    dev = kernels.kernels_of(kernels.find_backend(arrays[0]) or Backend.CPU)
+    if dev.xp is np:
+        return dev, *(np.asarray(A) for A in arrays)
+    else:
+        return dev, *arrays
+
+
+def cluster_histogram(offsets, plot: bool = False) -> tuple:
+    """Return a histogram of the clusters' sizes, as arrays of offsets' backend.
 
     Args:
-        clusters (list): Index arrays of the clusters, as from classify_vortices
-        plot (bool): Whether to plot the histogram (needs matplotlib)
+        offsets (Any): The clusters' offsets, as VortexClusters.offsets:
+            numpy, cupy or MLX.
+        plot (bool): Whether to plot the histogram (needs matplotlib).
+
     Returns:
-        hist, bin_edges (np.ndarray): hist[n - 1] is the number of clusters of
-          n vortices, for n = 1 to the largest size; bin_edges are the
-          half-integers around each size. Both are empty but for the edge 0.5
-          when there is no cluster.
+        hist, bin_edges: hist[n - 1] is the number of clusters of n
+            vortices, for n = 1 to the largest size; bin_edges are the
+            half-integers around each size. Both are empty but for the edge
+            0.5 when there is no cluster.
     """
-    lengths = np.array([len(c) for c in clusters], dtype=np.int64)
-    hist = np.bincount(lengths)[1:]
-    bin_edges = np.arange(len(hist) + 1) + HALF_BIN
+    dev, offsets = _backend(offsets)
+    xp = dev.xp
+    sizes = offsets[1:] - offsets[:-1]
+    largest = int(sizes.max()) if sizes.size else 0
+    hist = dev.add_at(xp.zeros(largest + 1, dtype=sizes.dtype), sizes, 1)[1:]
+    bin_edges = xp.arange(largest + 1) + HALF_BIN
     if plot:
-        _plot_cluster_histogram(hist, bin_edges)
+        _plot_cluster_histogram(dev.to_host(hist), dev.to_host(bin_edges))
     return hist, bin_edges
 
 
@@ -463,44 +373,65 @@ def _plot_cluster_histogram(hist: np.ndarray, bin_edges: np.ndarray) -> None:
     plt.show()
 
 
-def cluster_barycenters(vortices: np.ndarray, clusters: list) -> np.ndarray:
-    """Returns an array of barycenters from a list of clusters
+def _cluster_of(dev: ModuleType, offsets):
+    """Return, for each entry of members, the index of its cluster."""
+    xp = dev.xp
+    # The clusters started up to each entry, the first aside.
+    starts = dev.add_at(
+        xp.zeros(int(offsets[-1]) + 1, dtype=offsets.dtype), offsets[1:], 1
+    )
+    return xp.cumsum(starts[:-1])
+
+
+def _cluster_sums(dev: ModuleType, values, cluster, count: int):
+    """Return the sums of values, a row per member, over each of count clusters."""
+    zeros = dev.xp.zeros((count, *values.shape[1:]), dtype=values.dtype)
+    return dev.add_at(zeros, cluster, values)
+
+
+def cluster_barycenters(vortices, members, offsets):
+    """Return the clusters' barycentres, as an array of the positions' backend.
 
     Args:
-        vortices (np.ndarray): (n, 2) positions (x, y), as Vortices.positions;
-            further columns are ignored
-        clusters (list): Index arrays of the clusters [cluster0, cluster1, ...]
+        vortices (Any): (n, 2) positions (x, y), as Vortices.positions;
+            further columns are ignored. numpy, cupy or MLX.
+        members (Any): The clusters' members, as VortexClusters.members.
+        offsets (Any): Their offsets, as VortexClusters.offsets.
 
     Returns:
-        np.ndarray: The array of barycenters
+        ``(clusters, 2)`` float32 barycentres (x, y), summed in the
+            positions' float type.
     """
-    barys = np.zeros((len(clusters), 2), dtype=np.float32)
-    for k, c in enumerate(clusters):
-        length = len(c)
-        barys[k, 0] = np.sum(vortices[c, 0]) / length
-        barys[k, 1] = np.sum(vortices[c, 1]) / length
-    return barys
+    dev, vortices, members, offsets = _backend(vortices, members, offsets)
+    sizes = offsets[1:] - offsets[:-1]
+    if len(sizes) == 0:
+        return dev.xp.zeros((0, PLANE_AXES), dtype=dev.xp.float32)
+    cluster = _cluster_of(dev, offsets)
+    sums = _cluster_sums(dev, vortices[members, :PLANE_AXES], cluster, len(sizes))
+    return (sums / sizes[:, None]).astype(dev.xp.float32)
 
 
-def cluster_radii(
-    vortices: np.ndarray, clusters: list, barys: np.ndarray
-) -> np.ndarray:
-    """Computes the cluster radius
+def cluster_radii(vortices, members, offsets, barys):
+    """Return the clusters' mean distances of their members to their barycentre.
 
     Args:
-        vortices (np.ndarray): (n, 2) positions (x, y), as Vortices.positions;
-            further columns are ignored
-        clusters (list): Index arrays of the clusters [cluster0, cluster1, ...]
-        barys (np.ndarray): array of barycenters
+        vortices (Any): (n, 2) positions (x, y), as Vortices.positions;
+            further columns are ignored. numpy, cupy or MLX.
+        members (Any): The clusters' members, as VortexClusters.members.
+        offsets (Any): Their offsets, as VortexClusters.offsets.
+        barys (Any): ``(clusters, 2)`` barycentres, as from
+            cluster_barycenters.
 
     Returns:
-        np.ndarray: The array of radii
+        ``(clusters,)`` float32 radii, an array of the positions' backend.
     """
-    radii = np.zeros(barys.shape[0], dtype=np.float32)
-    for k, c in enumerate(clusters):
-        length = len(c)
-        radii[k] = (
-            np.sum(np.hypot(vortices[c, 0] - barys[k, 0], vortices[c, 1] - barys[k, 1]))
-            / length
-        )
-    return radii
+    dev, vortices, members, offsets, barys = _backend(vortices, members, offsets, barys)
+    xp = dev.xp
+    sizes = offsets[1:] - offsets[:-1]
+    if len(sizes) == 0:
+        return xp.zeros((0,), dtype=xp.float32)
+    cluster = _cluster_of(dev, offsets)
+    away = vortices[members, :PLANE_AXES] - barys[cluster]
+    distance = xp.sqrt(away[:, 0] * away[:, 0] + away[:, 1] * away[:, 1])
+    total = _cluster_sums(dev, distance, cluster, len(sizes))
+    return (total / sizes).astype(xp.float32)

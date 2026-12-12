@@ -34,6 +34,10 @@ dependencies = [
 plot = ["matplotlib"]
 contrast = ["scikit-image"]
 slm = ["opencv-python", "screeninfo"]
+# Device kernels (PhaseUtils/kernels/cuda.py, metal.py), compiled at run time
+# through the array library: CUDA 13 wheels, which the box's driver runs.
+cuda = ["cupy-cuda13x; sys_platform == 'linux'"]
+metal = ["mlx; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [project.urls]
 Repository = "https://github.com/Quantum-Optics-LKB/PhaseUtils"
@@ -69,6 +73,10 @@ sdist.exclude = [
 # these changes: a C++ edit is picked up by the next `uv run` or `uv sync`.
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "native/**/*" }]
+
+# The device libraries are optional extras, absent from most environments.
+[tool.ty.analysis]
+replace-imports-with-any = ["cupy", "cupyx", "cupyx.**"]
 
 [tool.ruff]
 line-length = 88
