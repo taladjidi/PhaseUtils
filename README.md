@@ -19,7 +19,7 @@ uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/Quantum-Optics-LK
 
 - `numpy`
 - `scipy`
-- `numba` (interim, native kernels will replace it)
+- `numba` (the remaining JIT kernels of `contrast.py`, `SLM.py` and `ck`)
 - optional: `matplotlib` (`plot`), `scikit-image` (`contrast`), `opencv-python` and `screeninfo` (`slm`)
 
 ### GPU computing
@@ -54,8 +54,8 @@ A set of utilities to study 2D turbulence in fluids of light. The main code is `
 
 The code contains three main routines : 
 - `helmholtz_decomp` to extract both the compressible and incompressible velocities of the flow using the Helmholtz decomposition into rotationnal and irrotationnal parts
-- `vortex_detection` to detect vortices
-- `cluster_vortices` to cluster vortices into dipoles and clusters of same sign vortices.
+- `vortices.detect_vortices` to detect vortices
+- `vortices.classify_vortices` to sort vortices into dipoles and clusters of same sign vortices.
 
 A sample phase front is in `examples/v500_1_phase.txt`.
 
@@ -68,7 +68,8 @@ From this, the function `helmholtz_decomp` retrieves the compressible and incomp
 
 ### Vortex detection
 ![vortex](assets/vortex_detection.png)
-Vortex detection is carried out by brute force calculation of the circulation of the phase gradient on a 4 pixel closed contour. If a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://www.google.com/url?sa=t&rct=j&q=&esrc=s&source=web&cd=&cad=rja&uact=8&ved=2ahUKEwjB9qyC27D6AhWKZMAKHQNuD8gQFnoECBUQAQ&url=https%3A%2F%2Fopg.optica.org%2Fabstract.cfm%3Furi%3Doe-20-5-4988&usg=AOvVaw1tuvDn9DdnRWvQxqjd1SVL).
+`detect_vortices(field)` takes a complex field (a phase map is `np.exp(1j * phase)`) and counts the winding of its phase round each plaquette of 4 neighbouring pixels: if a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://www.google.com/url?sa=t&rct=j&q=&esrc=s&source=web&cd=&cad=rja&uact=8&ved=2ahUKEwjB9qyC27D6AhWKZMAKHQNuD8gQFnoECBUQAQ&url=https%3A%2F%2Fopg.optica.org%2Fabstract.cfm%3Furi%3Doe-20-5-4988&usg=AOvVaw1tuvDn9DdnRWvQxqjd1SVL).\
+A winding is kept where the intensity, averaged over a box of side `2 smoothing` about it, is at least `floor` times the plane's mean, which drops the singularities of the dark noise. Each vortex is placed at the zero of the field's bilinear interpolant on its plaquette, in pixels with x along the columns (or in the units of `spacing`, from `origin`). The kernel is C++ (`native/cpu`), built by `uv sync`.
 
 ### Vortex clustering
 ![cluster](assets/clusters.png)
@@ -77,10 +78,8 @@ Once we have detected vortices, one interesting observable to compute is how the
 - Any pair of same sign vortices that are closer to each other than either is to an opposite sign vortices are put in the same cluster 
 (see [this paper](https://journals.aps.org/prl/abstract/10.1103/PhysRevLett.112.145301) for more details).
 
-Clustering builds a dense pair-distance matrix between the vortices, which costs $O(N^2)$ memory.\
-We then apply the first rule with `_dipoles`: `_mutual_opposite_pairs` finds the opposite-sign mutual nearest neighbors, which leave as dipoles, and this is repeated until no dipole is left.\
-Then, `_same_sign_edges` applies the second rule to the remaining vortices: two same-sign vortices are linked when they are closer to each other than either is to an opposite-sign vortex. These links form an undirected graph whose nodes are the remaining vortices.\
-Finally, the clusters are the connected components of this graph, found with `scipy.sparse.csgraph.connected_components`. 
+`classify_vortices(positions, charges)` applies the first rule with a k-d tree: the opposite-sign mutual nearest neighbours leave as dipoles, and this is repeated until no dipole is left; ties go to the lowest indices.\
+Then two same-sign vortices of the rest are linked when they are closer to each other than either is to an opposite-sign vortex, and the clusters are the connected components of these links, found with `scipy.sparse.csgraph.connected_components`.
 
 ### Examples and tests
 

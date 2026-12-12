@@ -1,6 +1,7 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+# scikit-build-core runs CMake on native/ (NLSE's build, 2c34fb64).
+requires = ["scikit-build-core>=1.1.2"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "PhaseUtils"
@@ -26,7 +27,7 @@ classifiers = [
 dependencies = [
     "numpy>=2",
     "scipy>=1.11",
-    "numba>=0.60", # interim, native kernels replace it
+    "numba>=0.60", # the JIT kernels off the live path (contrast, SLM, ck)
 ]
 
 [project.optional-dependencies]
@@ -41,8 +42,33 @@ Repository = "https://github.com/Quantum-Optics-LKB/PhaseUtils"
 dev = ["pytest", "ruff", "ty"]
 examples = ["tqdm", "pillow", "matplotlib"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["PhaseUtils"]
+# scikit-build-core runs CMake on native/ and installs its libraries to
+# PhaseUtils/_lib/ in the wheel; the Python package is copied from the source
+# tree. The libraries are loaded with ctypes, not imported, so one wheel
+# serves every Python: py3-none-<platform>.
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.source-dir = "native"
+cmake.build-type = "Release"
+# Kept between builds, so the rebuild after a C++ edit is incremental.
+build-dir = "build/{wheel_tag}"
+wheel.py-api = "py3"
+wheel.packages = ["PhaseUtils"]
+# An allow-list: the package, the native sources and the files the build
+# reads (tex/, assets/, paper/ and examples/ made the sdist 33 MB).
+sdist.exclude = [
+    "/*",
+    "!/PhaseUtils",
+    "!/native",
+    "!/README.md",
+    "!/LICENSE",
+    "!/pyproject.toml",
+]
+
+# uv reinstalls the editable package, which rebuilds the library, when one of
+# these changes: a C++ edit is picked up by the next `uv run` or `uv sync`.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "native/**/*" }]
 
 [tool.ruff]
 line-length = 88

@@ -1,5 +1,5 @@
 """Closed-form tests of PhaseUtils.velocity: radial profiles, velocity,
-energies, vortex detection and the correlation / Bessel chain."""
+energies and the correlation / Bessel chain."""
 
 import numpy as np
 import pytest
@@ -19,14 +19,6 @@ VELOCITY_TOLERANCE = 1e-5
 
 SPECTRUM_GRID = (64, 65)  # pixels, (rows, columns)
 SPECTRUM_MODE = 5  # periods of the cosine across the columns
-
-VORTEX_GRID = 64  # pixels
-VORTEX_POSITION = (20.5, 30.5)  # (x, y) pixels, centre of the plaquette (20, 30)
-DIPOLE_PARTNER = (26.5, 30.5)  # (x, y) pixels of the opposite-sign vortex
-SMOOTH_AMPLITUDE = 2.0  # rad, Gaussian bump of the vortex-free phase
-SMOOTH_WAIST = 10.0  # pixels
-SMOOTH_TILT = 0.3  # rad per pixel
-PLAQUETTE_RADII = (1, 2, 3)  # pixels
 
 GAUSSIAN_WAIST = 1.0  # m, psi = exp(-r^2 / (2 w^2))
 CORRELATION_PIXEL = 0.1  # m
@@ -109,42 +101,6 @@ def test_energy_spectrum_of_a_cosine():
     expected[SPECTRUM_MODE] = ny * nx / 2
     assert np.allclose(spectrum, expected, rtol=0, atol=SUM_TOLERANCE * ny * nx)
     assert spectrum.sum() == pytest.approx(velocity.energy(u, u)[0], rel=SUM_TOLERANCE)
-
-
-def vortex_phase(position, charge):
-    y, x = np.indices((VORTEX_GRID, VORTEX_GRID))
-    return np.angle((x - position[0]) + 1j * charge * (y - position[1]))
-
-
-def as_rows(vortices):
-    return sorted(map(tuple, vortices.tolist()))
-
-
-@pytest.mark.parametrize("r", PLAQUETTE_RADII)
-@pytest.mark.parametrize("charge", [1, -1])
-def test_single_vortex_is_found(r, charge):
-    found = velocity.vortex_detection(vortex_phase(VORTEX_POSITION, charge), r=r)
-    expected = [(VORTEX_POSITION[0] - 0.5, VORTEX_POSITION[1] - 0.5, charge)]
-    assert as_rows(found) == expected
-
-
-@pytest.mark.parametrize("r", PLAQUETTE_RADII)
-def test_dipole_is_found(r):
-    phase = vortex_phase(VORTEX_POSITION, 1) + vortex_phase(DIPOLE_PARTNER, -1)
-    found = velocity.vortex_detection(np.angle(np.exp(1j * phase)), r=r)
-    expected = [
-        (VORTEX_POSITION[0] - 0.5, VORTEX_POSITION[1] - 0.5, 1),
-        (DIPOLE_PARTNER[0] - 0.5, DIPOLE_PARTNER[1] - 0.5, -1),
-    ]
-    assert as_rows(found) == expected
-
-
-@pytest.mark.parametrize("r", PLAQUETTE_RADII)
-def test_smooth_phase_has_no_vortex(r):
-    y, x = np.indices((VORTEX_GRID, VORTEX_GRID)) - VORTEX_GRID / 2
-    phase = SMOOTH_AMPLITUDE * np.exp(-(x**2 + y**2) / SMOOTH_WAIST**2)
-    phase += SMOOTH_TILT * x
-    assert len(velocity.vortex_detection(np.angle(np.exp(1j * phase)), r=r)) == 0
 
 
 def centred_axis(n, d):
