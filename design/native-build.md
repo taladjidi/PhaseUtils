@@ -37,6 +37,7 @@ M3 Max (12P+4E), Python 3.12.16, numpy 2.5.5, scipy 1.18.1, numba 0.68.1, mlx 0.
 | angle | 3.0 (numba) | 1 | ~3 | yes | 1.1 |
 | detect_vortices | 184 old -> 5.7 (floor 0.1) / 8.0 (floor 0) | 3 | 3.1 kernel + host | <1 est | ~1 est |
 | total | 208 old (phase_fast + vortex_detection); 30 after stage 1 | 16.7 | ~17: does not fit at full resolution | fits | 3.4 measured for rfft2+demod+ifft2+angle, ~5 with detection |
+| velocity + helmholtz_decomp (1080x1920 c64) | 129 old on the M3 Max (velocity(phase) 46 + helmholtz 84; a field raised TypeError) | 3 | 9.0 (M3 Max, 16 threads) / 31.9 (box, 8 threads) | 2.8 (RTX 3050) | 1.6 |
 
 - Flagged, fits on no backend as is: `classify_vortices` takes 69 ms for 22k vortices, which is sequential host work.
   - Run it off the frame loop (every Nth frame, or a worker); or

@@ -1,13 +1,31 @@
-from functools import lru_cache
+"""Field and phase of off-axis interferograms, on numpy, cupy and MLX arrays.
+
+Every per-frame function takes a numpy, cupy or MLX array and returns arrays
+of the same library (kernels.backend_of). The fast recoveries (im_osc_fast,
+im_osc_fast_t, phase_fast, contr_fast, angle_fast, carrier_offset) compute in
+float32 / complex64 on every backend through kernels/contrast.py:
+libphaseutils_cpu and scipy.fft on the CPU, shared_source/contrast.h and the
+array library's FFT on CUDA and Metal. im_osc, contr and phase find the
+fringe peak with scikit-image, and centre and waist fit with scipy: they run
+on the host and give their arrays back on the input's backend.
+"""
+
+import functools
 from typing import Any
 
-import numba
 import numpy as np
 from scipy import fft, optimize
 from scipy.ndimage import gaussian_filter
 
+from .kernels import Backend, backend_of, find_backend, kernels_of
+from .kernels import contrast as kernels
+
 # scipy.fft worker threads: -1 uses every CPU core (scipy.fft docs, `workers`)
 FFT_WORKERS = -1
+# The reference arm's amplitude below this fraction of its maximum is set to
+# 1, so that the frame is not divided by its dark edges (Superfluidity
+# super_git/scan_k_tur_setup.py compute_phase, the owner's convention).
+REFERENCE_FLOOR = 1e-2
 
 
 def gauss_fit(x, waist, mean) -> Any:
@@ -25,70 +43,85 @@ def gauss_fit(x, waist, mean) -> Any:
     return np.exp(-2 * (x - mean) ** 2 / waist**2)
 
 
-@numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
-def angle_fast(x: np.ndarray) -> np.ndarray:
-    """Accelerates a smidge angle by using fastmath
+def _array(A):
+    """Return A if it is a numpy, cupy or MLX array, else A as a numpy array."""
+    return A if find_backend(A) is not None else np.asarray(A)
+
+
+def _on_host(function):
+    """Run function on the host copy of its first argument; return its arrays
+    on that argument's backend."""
+
+    @functools.wraps(function)
+    def on_host(im, *args, **kwargs):
+        im = _array(im)
+        dev = kernels_of(backend_of(im))
+        return _to_backend(dev, function(dev.to_host(im), *args, **kwargs))
+
+    return on_host
+
+
+def _to_backend(dev, result):
+    """Return result's numpy arrays, in tuples too, as arrays of dev's backend."""
+    if isinstance(result, tuple):
+        return tuple(_to_backend(dev, item) for item in result)
+    elif isinstance(result, np.ndarray):
+        return dev.from_host(result)
+    else:
+        return result
+
+
+def angle_fast(x) -> Any:
+    """Return the argument of a complex field, float32, on its backend.
 
     Args:
-        x (np.ndarray): The complex field
+        x (Any): The complex field, any shape.
 
     Returns:
-        np.ndarray: the argument of the complex field
+        Any: Its argument in (-pi, pi], float32.
     """
-    out = np.empty_like(x, dtype=np.float32)
-    for i in numba.prange(x.shape[0]):
-        for j in range(x.shape[1]):
-            out[i, j] = np.angle(x[i, j])
-    return out
+    return kernels.angle(_array(x))
 
 
-@numba.njit(fastmath=True, nogil=True, cache=True, parallel=True, boundscheck=False)
-def exp_angle_fast_scalar(x: np.ndarray, y: complex) -> None:
-    """Fast multiplication by exp(-1j*y)
+def exp_angle_fast_scalar(x, y) -> Any:
+    """Multiply x by exp(-1j * angle(y)): in place on numpy and cupy.
 
     Args:
-        x (np.ndarray): The input array
-        y (complex): the scalar to multiply
+        x (Any): The complex64 array.
+        y (complex): The value whose phase is removed.
+
     Returns:
-        None
+        Any: x times exp(-1j * angle(y)): x itself on numpy and cupy, a new
+            array on MLX (immutable).
     """
-    for i in numba.prange(x.shape[0]):
-        for j in range(x.shape[1]):
-            x[i, j] *= np.exp(-1j * np.angle(y))
+    found, dev = kernels.backend(x)
+    value = y if find_backend(y) is found else dev.from_host(np.asarray(y))
+    turn = kernels.unit_conjugate(dev.cast(value, np.complex64))
+    if found is Backend.METAL:
+        return x * turn
+    x *= turn
+    return x
 
 
-@lru_cache(maxsize=10)
-@numba.njit(fastmath=True, nogil=True, cache=True, parallel=True, boundscheck=False)
-def disk(m: int, n: int, center: tuple, radius: int) -> np.ndarray:
-    """Numba compatible mgrid in i,j indexing style
-
-    Args:
-        m (int) : size along i axis
-        n (int) : size along j axis
-    Returns:
-        np.ndarray: xx, yy like numpy's meshgrid
-    """
-    out = np.zeros((m, n), dtype=np.uint8)
-    for i in numba.prange(m):
-        for j in numba.prange(n):
-            r = (i - center[0]) * (i - center[0]) + (j - center[1]) * (j - center[1])
-            out[i, j] = r < radius * radius
-    return out
+def _profiles(im) -> tuple[np.ndarray, np.ndarray]:
+    """Return an image's column and row sums, each over its maximum, on the host."""
+    found, dev = kernels.backend(_array(im))
+    real = im if found is Backend.CPU else dev.cast(im, np.float32)
+    out_x = dev.to_host(dev.xp.sum(real, axis=0)).astype(np.float64)
+    out_y = dev.to_host(dev.xp.sum(real, axis=1)).astype(np.float64)
+    return out_x / np.max(out_x), out_y / np.max(out_y)
 
 
 def centre(im, truncate: bool = True) -> tuple:
     """Fits the center of the image using gaussian fitting
 
     Args:
-        im (np.ndarray): The image to fit
+        im (Any): The image to fit, any backend; the fit runs on the host
 
     Returns:
         Tuple(int): The coordinates of the fitted center.
     """
-    out_x = np.sum(im, axis=0)
-    out_x = out_x / np.max(out_x)
-    out_y = np.sum(im, axis=1)
-    out_y = out_y / np.max(out_y)
+    out_x, out_y = _profiles(im)
 
     absc = np.linspace(0, im.shape[1] - 1, im.shape[1])
     ordo = np.linspace(0, im.shape[0] - 1, im.shape[0])
@@ -112,15 +145,12 @@ def waist(im, plot=False) -> tuple[float, float]:
     """Fits the waist of the image using gaussian fitting
 
     Args:
-        im (np.ndarray): The image to fit
+        im (Any): The image to fit, any backend; the fit runs on the host
 
     Returns:
         Tuple(float): The fitted waists along x and y.
     """
-    out_x = np.sum(im, axis=0)
-    out_x = out_x / np.max(out_x)
-    out_y = np.sum(im, axis=1)
-    out_y = out_y / np.max(out_y)
+    out_x, out_y = _profiles(im)
 
     absc = np.linspace(0, im.shape[1] - 1, im.shape[1])
     ordo = np.linspace(0, im.shape[0] - 1, im.shape[0])
@@ -201,33 +231,48 @@ def _dc_disk_mask(shape: tuple[int, int], radius: float) -> np.ndarray:
     )
 
 
-def _low_pass_decimated(
-    im_fft: np.ndarray, shape: tuple[int, int], radius: float
-) -> np.ndarray:
+@functools.cache
+def _dc_disk(backend: Backend, shape: tuple[int, int], radius: float):
+    """_dc_disk_mask as float32 on a backend, built once per shape and radius."""
+    return kernels_of(backend).from_host(
+        _dc_disk_mask(shape, radius).astype(np.float32)
+    )
+
+
+def _low_pass_decimated(im_fft, shape: tuple[int, int], radius: float):
     """Low-pass part of an image, sampled at its even pixels.
 
     Args:
-        im_fft (np.ndarray): rfft2 spectrum of the image, shape
-            (..., Ny, Nx // 2 + 1).
+        im_fft (Any): rfft2 spectrum of the image, shape
+            (..., Ny, Nx // 2 + 1), complex64.
         shape (tuple): Shape (Ny, Nx) of the image.
         radius (float): Radius in frequency bins of the disk kept around DC.
 
     Returns:
-        np.ndarray: Real array of shape (..., Ny // 2, Nx // 2) equal to the
-            low-pass part of the image at pixels (2i, 2j).
+        Any: Real array of shape (..., Ny // 2, Nx // 2) equal to the
+            low-pass part of the image at pixels (2i, 2j), float32.
     """
+    found, dev = kernels.backend(im_fft)
     ny, nx = shape[0] // 2, shape[1] // 2
     top = (ny + 1) // 2
     bottom = ny - top
     cols = nx // 2 + 1
-    spec = np.empty(im_fft.shape[:-2] + (ny, cols), dtype=im_fft.dtype)
-    spec[..., :top, :] = im_fft[..., :top, :cols]
-    spec[..., top:, :] = im_fft[..., im_fft.shape[-2] - bottom :, :cols]
-    spec *= _dc_disk_mask((ny, cols), radius)
+    spec = dev.xp.concatenate(
+        [im_fft[..., :top, :cols], im_fft[..., im_fft.shape[-2] - bottom :, :cols]],
+        axis=-2,
+    )
+    spec = spec * _dc_disk(found, (ny, cols), radius)
     scale = ny * nx / (shape[0] * shape[1])
-    return scale * fft.irfft2(spec, s=(ny, nx), workers=FFT_WORKERS)
+    return scale * kernels.irfft2(spec, (ny, nx))
 
 
+def _continuous(im_fft, shape: tuple[int, int], radius: float):
+    """The low-pass part |E_ref|^2 + |E|^2 of an image, from its rfft2 spectrum."""
+    found = find_backend(im_fft)
+    return kernels.irfft2(im_fft * _dc_disk(found, im_fft.shape[-2:], radius), shape)
+
+
+@_on_host
 def im_osc(
     im: np.ndarray,
     cont: bool = False,
@@ -244,7 +289,8 @@ def im_osc(
     upper half of the rfft2 spectrum, the oscillating component is
     conj(E_ref) * E, with its global phase set to zero at the image centre
     (Ny // 2, Nx // 2). Needs scikit-image (extra `contrast`), and matplotlib
-    (extra `plot`) for plot=True.
+    (extra `plot`) for plot=True. Runs on the host: a cupy or MLX image
+    comes back as arrays of its backend.
 
     :param np.ndarray im: Description of parameter `im`.
     :param bool cont: Returns or not the continuons component
@@ -315,7 +361,9 @@ def im_osc(
         :, im_fft.shape[1] // 2 : im_fft_fringe.shape[1] // 2 + im_fft.shape[1] // 2 + 1
     ] = im_fft
     im_fringe = fft.ifft2(np.fft.fftshift(im_fft_fringe), workers=FFT_WORKERS)
-    exp_angle_fast_scalar(im_fringe, im_fringe[im.shape[0] // 2, im.shape[1] // 2])
+    im_fringe = exp_angle_fast_scalar(
+        im_fringe, im_fringe[im.shape[0] // 2, im.shape[1] // 2]
+    )
     if plot:
         _plot_im_osc(im, im_fft_orig, im_fft, im_fringe, (x, y), center_osc, r_osc)
     if cont:
@@ -372,6 +420,7 @@ def _plot_im_osc(
     plt.show()
 
 
+@_on_host
 def contr(im: np.ndarray) -> np.ndarray:
     """Computes the contrast of an interferogram
 
@@ -387,6 +436,7 @@ def contr(im: np.ndarray) -> np.ndarray:
     return 2 * analytic / cont
 
 
+@_on_host
 def phase(
     im: np.ndarray, plot: bool = False, masks: tuple = None, big: bool = False
 ) -> np.ndarray:
@@ -407,23 +457,30 @@ def phase(
     return unwrap_phase(np.angle(im_fringe))
 
 
+def _real_spectrum(im, inverse=None):
+    """Return the image as float32 (times inverse) and its rfft2 spectrum."""
+    real = kernels.real_frame(_array(im), inverse)
+    return kernels.rfft2(real)
+
+
 def im_osc_fast(
-    im: np.ndarray,
+    im,
     radius: int = 0,
     cont: bool = False,
     center: tuple[int, int] | None = None,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+) -> Any:
     """Return the field.
 
     Fast field recovery assuming ideal reference angle i.e minimum fringe
     size of sqrt(2) pixels: the fringe peak sits at `center` in the rfft2
     spectrum. For an interferogram I = |E_ref exp(-i k_c.r) + E|^2 whose
-    carrier k_c points to `center`, the field is conj(E_ref) * E. For a 2D
-    image its global phase is set to zero at the image centre
-    (Ny // 2, Nx // 2).
+    carrier k_c points to `center`, the field is conj(E_ref) * E: the bins
+    of the open disk of radius `radius` about `center`, moved to frequency
+    0. For a 2D image its global phase is set to zero at the image centre
+    (Ny // 2, Nx // 2). Computes in float32 / complex64 on every backend.
 
     Args:
-        im (np.ndarray): Interferogram, shape (..., Ny, Nx).
+        im (Any): Interferogram, shape (..., Ny, Nx), numpy, cupy or MLX.
         radius (int, optional): Radius of the Fourier filter in px.
             0 selects min(Ny, Nx) // 4. Defaults to 0.
         cont (bool, optional): Also returns the continuous part of the
@@ -432,89 +489,51 @@ def im_osc_fast(
             rfft2 spectrum. Defaults to (Ny // 4, Nx // 4).
 
     Returns:
-        np.ndarray: Recovered field, shape (..., Ny, Nx), or
+        Any: Recovered field, complex64, shape (..., Ny, Nx), or
             (im_cont, field) if cont, where im_cont is the real low-pass part
-            |E_ref|^2 + |E|^2 of the interferogram.
+            |E_ref|^2 + |E|^2 of the interferogram; arrays of im's backend.
     """
+    image = tuple(im.shape[-2:])
     if radius == 0:
-        radius = min(im.shape[-2:]) // 4
+        radius = min(image) // 4
     if center is None:
-        center = (im.shape[-2] // 4, im.shape[-1] // 4)
-    im_ifft = np.empty(im.shape, dtype=np.complex64)
-    im_fft = fft.rfft2(im, workers=FFT_WORKERS)
+        center = (image[0] // 4, image[1] // 4)
+    im_fft = _real_spectrum(im)
+    where = kernels.band(image, center, radius, decimated=False)
+    field, _ = kernels.field(im_fft, where, centre=len(im.shape) == 2)
     if cont:
         cont_size = int((np.sqrt(2) - 1) * radius)
-        mask_cont = _dc_disk_mask(im_fft.shape[-2:], cont_size)
-        im_cont = fft.irfft2(im_fft * mask_cont, s=im.shape[-2:], workers=FFT_WORKERS)
-    if center is not None:
-        offset = (
-            -center[0] + im_fft.shape[-2] // 2,
-            -center[1] + im_fft.shape[-1] // 2,
-        )
-        im_fft = np.roll(im_fft, offset, axis=(-2, -1))
-    mask = disk(
-        *im_fft.shape[-2:],
-        center=(im_fft.shape[-2] // 2, im_fft.shape[-1] // 2),
-        radius=radius,
-    )
-    im_fft *= mask
-    # upper left quadran
-    im_ifft[..., :radius, :radius] = im_fft[
-        ...,
-        im_fft.shape[-2] // 2 : im_fft.shape[-2] // 2 + radius,
-        im_fft.shape[-1] // 2 : im_fft.shape[-1] // 2 + radius,
-    ]
-    # bottom left quadran
-    im_ifft[..., -radius:, :radius] = im_fft[
-        ...,
-        im_fft.shape[-2] // 2 - radius : im_fft.shape[-2] // 2,
-        im_fft.shape[-1] // 2 : im_fft.shape[-1] // 2 + radius,
-    ]
-    # upper right quadran
-    im_ifft[..., :radius, -radius:] = im_fft[
-        ...,
-        im_fft.shape[-2] // 2 : im_fft.shape[-2] // 2 + radius,
-        im_fft.shape[-1] // 2 - radius : im_fft.shape[-1] // 2,
-    ]
-    # bottom right quadran
-    im_ifft[..., -radius:, -radius:] = im_fft[
-        ...,
-        im_fft.shape[-2] // 2 - radius : im_fft.shape[-2] // 2,
-        im_fft.shape[-1] // 2 - radius : im_fft.shape[-1] // 2,
-    ]
-    # set the rest to 0 bc np.empty does not instantiate an actual empty array
-    im_ifft[..., radius:-radius, radius:-radius] = 0
-    im_ifft[..., radius:-radius, :radius] = 0
-    im_ifft[..., radius:-radius, -radius:] = 0
-    im_ifft[..., -radius:, radius:-radius] = 0
-    im_ifft[..., :radius, radius:-radius] = 0
-    im_ifft = fft.ifft2(im_ifft, workers=FFT_WORKERS)
-    if im.ndim == 2:
-        exp_angle_fast_scalar(
-            im_ifft, im_ifft[im_ifft.shape[0] // 2, im_ifft.shape[1] // 2]
-        )
-    if cont:
-        return im_cont, im_ifft
-    return im_ifft
+        return _continuous(im_fft, image, cont_size), field
+    return field
+
+
+def _decimated_band(image: tuple, radius: int, center: tuple | None) -> kernels.Band:
+    """im_osc_fast_t's band: its defaults filled in."""
+    rows, cols = image[0], image[1] // 2 + 1
+    if radius == 0:
+        radius = min(rows, cols) // 2
+    if center is None:
+        center = (rows // 4, cols // 2)
+    return kernels.band(image, center, radius, decimated=True)
 
 
 def im_osc_fast_t(
-    im: np.ndarray,
+    im,
     radius: int = 0,
     center: tuple[int, int] | None = None,
     cont: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+) -> Any:
     """Return the field.
 
     Fast field recovery assuming ideal reference angle i.e minimum fringe
     size of sqrt(2) pixels, see im_osc_fast for the field convention.
 
     Truncated for optimal speed: returns an array with size (Ny//2, Nx//2)
-    since the recovery process has a resolution of 2px. For even Ny and Nx,
-    element (i, j) is the field at pixel (2i, 2j) of the interferogram.
+    since the recovery process has a resolution of 2px. Element (i, j) is
+    the field at pixel (2i, 2j) of the interferogram.
 
     Args:
-        im (np.ndarray): Interferogram, shape (..., Ny, Nx).
+        im (Any): Interferogram, shape (..., Ny, Nx), numpy, cupy or MLX.
         radius (int, optional): Radius of the Fourier filter in px.
             0 selects min(Ny, Nx // 2 + 1) // 2. Defaults to 0.
         center (tuple, optional): (row, column) of the fringe peak in the
@@ -523,64 +542,90 @@ def im_osc_fast_t(
             interferogram. Defaults to False.
 
     Returns:
-        np.ndarray: Recovered field, shape (..., Ny // 2, Nx // 2), or
+        Any: Recovered field, complex64, shape (..., Ny // 2, Nx // 2), or
             (im_cont, field) if cont, where im_cont is the real low-pass part
-            |E_ref|^2 + |E|^2 on the same grid.
+            |E_ref|^2 + |E|^2 on the same grid; arrays of im's backend.
     """
-    im_fft = fft.rfft2(im, workers=FFT_WORKERS)
-    if radius == 0:
-        radius = min(im_fft.shape[-2:]) // 2
-    if center is None:
-        center = (im_fft.shape[-2] // 4, im_fft.shape[-1] // 2)
+    image = tuple(im.shape[-2:])
+    where = _decimated_band(image, radius, center)
+    im_fft = _real_spectrum(im)
+    field, _ = kernels.field(im_fft, where, centre=len(im.shape) == 2)
     if cont:
+        radius = int(np.sqrt(where.limit))
         cont_size = int((np.sqrt(2) - 1) * radius)
-        im_cont = _low_pass_decimated(im_fft, im.shape[-2:], cont_size)
-    if center is not None:
-        offset = (
-            -center[0] + im_fft.shape[-2] // 2,
-            -center[1] + im_fft.shape[-1] // 2,
-        )
-        im_fft = np.roll(im_fft, offset, axis=(-2, -1))
-    im_fft = im_fft[
-        ...,
-        im_fft.shape[-2] // 4 : -im_fft.shape[-2] // 4,
-        : im_fft.shape[-1] - 1,
-    ]
-    mask = disk(
-        *im_fft.shape[-2:],
-        center=(im_fft.shape[-2] // 2, im_fft.shape[-1] // 2),
-        radius=radius,
-    )
-    im_fft *= mask
-    im_ifft = fft.ifft2(np.fft.fftshift(im_fft, axes=(-2, -1)), workers=FFT_WORKERS)
-    # the inverse FFT on the decimated grid normalises by its own size
-    im_ifft *= im_ifft.shape[-2] * im_ifft.shape[-1] / (im.shape[-2] * im.shape[-1])
-    if im.ndim == 2:
-        exp_angle_fast_scalar(
-            im_ifft, im_ifft[im_ifft.shape[0] // 2, im_ifft.shape[1] // 2]
-        )
-    if cont:
-        return im_cont, im_ifft
-    return im_ifft
+        return _low_pass_decimated(im_fft, image, cont_size), field
+    return field
 
 
-def phase_fast(
-    im: np.ndarray, radius: int = 0, cont: bool = False
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+def carrier_offset(
+    im,
+    radius: int = 0,
+    center: tuple[int, int] | None = None,
+    pitch: float = 1.0,
+) -> Any:
+    """Return the wavevector of the field about the fixed carrier, (kx, ky).
+
+    The centroid of |rfft2(im)| over im_osc_fast_t's band (the open disk of
+    `radius` bins about `center`), minus `center`, in rad per unit of
+    `pitch`: kx = 2 pi d_col / (Nx pitch) along columns, ky = 2 pi d_row /
+    (Ny pitch) along rows. A probe tilted by (kx, ky) off the reference's
+    carrier gives (kx, ky), clipped to the band.
+
+    Args:
+        im (Any): Interferogram, shape (..., Ny, Nx), numpy, cupy or MLX.
+        radius (int, optional): As im_osc_fast_t. Defaults to 0.
+        center (tuple, optional): As im_osc_fast_t. Defaults to None.
+        pitch (float, optional): The camera's pixel pitch (m: rad/m out).
+            Defaults to 1.
+
+    Returns:
+        Any: (..., 2) (kx, ky) of im's backend: float64 on numpy, float32 on
+            a device.
+    """
+    image = tuple(im.shape[-2:])
+    where = _decimated_band(image, radius, center)
+    band_spectrum = kernels.demodulate(_real_spectrum(im), where)
+    return kernels.wavevector(kernels.moments(band_spectrum), image, pitch)
+
+
+def reference_amplitude(intensity, floor: float = REFERENCE_FLOOR) -> Any:
+    """Return the reference arm's amplitude A_ref, by which a frame is divided.
+
+    A_ref = sqrt(intensity), set to 1 where it is at most floor times its
+    maximum (the owner's convention: compute_phase of Superfluidity
+    super_git/scan_k_tur_setup.py).
+
+    Args:
+        intensity (Any): The reference arm's intensity alone, (Ny, Nx).
+        floor (float, optional): The fraction of the maximum amplitude below
+            which A_ref is 1. Defaults to REFERENCE_FLOOR.
+
+    Returns:
+        Any: float32 A_ref, of intensity's backend.
+    """
+    intensity = _array(intensity)
+    dev = kernels_of(backend_of(intensity))
+    amplitude = dev.xp.sqrt(dev.cast(intensity, np.float32))
+    return dev.xp.where(
+        amplitude <= floor * dev.xp.max(amplitude), 1, amplitude
+    ).astype(amplitude.dtype)
+
+
+def phase_fast(im, radius: int = 0, cont: bool = False) -> Any:
     """Fast phase recovery assuming ideal reference angle
 
     The phase of the field of im_osc_fast (full resolution) in both modes.
 
     Args:
-        im (np.ndarray): 2D interferogram, shape (Ny, Nx).
+        im (Any): 2D interferogram, shape (Ny, Nx), numpy, cupy or MLX.
         radius (int, optional): Radius of filter in px. 0 selects
             min(Ny, Nx) // 4. Defaults to 0.
         cont (bool, optional): Also returns the continuous part of the
             interferogram. Defaults to False.
 
     Returns:
-        np.ndarray: Recovered phase (float32, shape (Ny, Nx)), or
-            (phase, im_cont) if cont.
+        Any: Recovered phase (float32, shape (Ny, Nx)), or (phase, im_cont)
+            if cont; arrays of im's backend.
     """
     if cont:
         im_cont, im_ifft = im_osc_fast(im, radius=radius, cont=True)
@@ -588,17 +633,16 @@ def phase_fast(
     return angle_fast(im_osc_fast(im, radius=radius))
 
 
-def contr_fast(im: np.ndarray) -> np.ndarray:
+def contr_fast(im) -> Any:
     """Computes the contrast of an interferogram assuming proper alignment
     i.e minimum fringe size of sqrt(2) pixels
 
     Args:
-        im (np.ndarray): The interferogram
+        im (Any): The interferogram, numpy, cupy or MLX.
 
     Returns:
-        np.ndarray: The contrast map
+        Any: The contrast map, float32, of im's backend.
     """
     im_cont, im_fringe = im_osc_fast(im, cont=True)
-    analytic = np.abs(im_fringe)
-    cont = np.abs(im_cont)
-    return 2 * analytic / cont
+    xp = kernels_of(backend_of(im_fringe)).xp
+    return 2 * xp.abs(im_fringe) / xp.abs(im_cont)

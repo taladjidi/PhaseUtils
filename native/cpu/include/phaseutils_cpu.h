@@ -9,7 +9,7 @@
 /* Raised with any change to the exports, a function added included;
    PhaseUtils/_native.py's ABI_VERSIONS["cpu"] holds the same number and
    refuses any other. */
-#define PHASEUTILS_CPU_ABI_VERSION 3
+#define PHASEUTILS_CPU_ABI_VERSION 4
 
 #if defined(__GNUC__)
 #define PHASEUTILS_CPU_API __attribute__((visibility("default")))
@@ -43,26 +43,47 @@ PHASEUTILS_CPU_API int phaseutils_cpu_set_threads(int threads);
 #define PHASEUTILS_CPU_VORTEX_COLUMNS 3
 
 /* The plaquettes of `planes` rows x cols planes of field whose field winds
-   about 0 along (r, c) -> (r, c + 1) -> (r + 1, c + 1) -> (r + 1, c), periodic,
-   kept where |field|^2 summed at the field's width over the 2 half_rows x
-   2 half_cols box about the plaquette (rows r - half_rows + 1 to r + half_rows,
-   periodic) reaches threshold[plane]; a threshold <= 0 keeps every one
-   (native/cpu/vortices.cpp). Each kept one takes a slot and is written as
-   PHASEUTILS_CPU_VORTEX_COLUMNS int32 at found[PHASEUTILS_CPU_VORTEX_COLUMNS
-   slot ...], and its corners in path order as 8 reals at corners[8 slot ...],
-   if the slot is under capacity, in no order; *count is set to the true
-   number. The winding is a crossing count whose products are compared, never
-   subtracted: any contraction finds the same. rows, cols >= 2,
-   1 <= half_rows <= rows / 2, 1 <= half_cols <= cols / 2, and
-   planes rows cols <= INT32_MAX. */
+   about 0 along (r, c) -> (r, c + 1) -> (r + 1, c + 1) -> (r + 1, c), the last
+   row and column wrapping to the first; unless periodic, the plaquettes of
+   the last row and column are skipped. A winding is kept where |field|^2
+   averaged over the box about the plaquette reaches least[plane]: rows
+   r - half_rows + 1 to r + half_rows and columns likewise, wrapped if
+   periodic, else clipped to the plane; summed at the field's width row by row
+   against least x the box's points rounded to that width; least <= 0 keeps
+   every one, NaN none (native/cpu/vortices.cpp,
+   PhaseUtils/kernels/shared_source/vortices.h). Each kept one takes a slot and
+   is written as PHASEUTILS_CPU_VORTEX_COLUMNS int32 at
+   found[PHASEUTILS_CPU_VORTEX_COLUMNS slot ...], and its corners in path
+   order as 8 reals at corners[8 slot ...], if the slot is under capacity, in
+   no order; *count is set to the true number. The winding is a crossing count
+   whose products are compared, never subtracted: any contraction finds the
+   same. rows, cols >= 2, 1 <= half_rows <= rows / 2,
+   1 <= half_cols <= cols / 2, and planes rows cols <= INT32_MAX. */
 PHASEUTILS_CPU_API int phaseutils_cpu_plaquette_vortices_c64(
-    const float *field, const double *threshold, size_t planes, size_t rows,
-    size_t cols, size_t half_rows, size_t half_cols, int32_t *found,
-    float *corners, size_t capacity, size_t *count);
+    const float *field, const double *least, size_t planes, size_t rows,
+    size_t cols, size_t half_rows, size_t half_cols, int periodic,
+    int32_t *found, float *corners, size_t capacity, size_t *count);
 PHASEUTILS_CPU_API int phaseutils_cpu_plaquette_vortices_c128(
-    const double *field, const double *threshold, size_t planes, size_t rows,
-    size_t cols, size_t half_rows, size_t half_cols, int32_t *found,
-    double *corners, size_t capacity, size_t *count);
+    const double *field, const double *least, size_t planes, size_t rows,
+    size_t cols, size_t half_rows, size_t half_cols, int periodic,
+    int32_t *found, double *corners, size_t capacity, size_t *count);
+
+/* The n vortices order picks from plaquette_vortices' found and corners
+   (order[i] a row of them), placed: positions[2 i ...] = (x, y) = grid[0 ..
+   1] + (c + u, r + v) grid[2 .. 3] for the plaquette's first corner (r, c),
+   (u, v) the zero of its corners' bilinear interpolant in binary64 (the
+   root nearest the plaquette, clipped to it, else its centre), a far half
+   wrapping to the first row or column; charges[i] and planes[i] the row's
+   (native/cpu/vortices.cpp, vortex_place of
+   PhaseUtils/kernels/shared_source/vortices.h). rows, cols >= 2. */
+PHASEUTILS_CPU_API int phaseutils_cpu_vortex_place_c64(
+    const int32_t *order, const int32_t *found, const float *corners, size_t n,
+    size_t rows, size_t cols, const double *grid, double *positions,
+    int32_t *charges, int64_t *planes);
+PHASEUTILS_CPU_API int phaseutils_cpu_vortex_place_c128(
+    const int32_t *order, const int32_t *found, const double *corners, size_t n,
+    size_t rows, size_t cols, const double *grid, double *positions,
+    int32_t *charges, int64_t *planes);
 
 /* classify_vortices (PhaseUtils/vortices.py): Reeves et al.'s rules
    (arXiv:1209.5824) on n vortices, positions (x, y) interleaved binary64,
@@ -84,6 +105,104 @@ PHASEUTILS_CPU_API int phaseutils_cpu_plaquette_vortices_c128(
 PHASEUTILS_CPU_API int phaseutils_cpu_classify_vortices(
     const double *positions, const int8_t *sign, size_t n, int32_t first_round,
     int32_t *partner, int32_t *round, int32_t *root, uint64_t *work);
+
+/* contrast (PhaseUtils/kernels/contrast.py, native/cpu/contrast.cpp): an
+   off-axis interferogram's per-frame steps. Complex arrays are complex64,
+   (re, im) interleaved floats, C order. */
+
+/* out[p, r, c] = frame[p plane_stride + r row_stride + c] as a float, times
+   inverse[r, c] if inverse is not null (the reference arm's 1 / amplitude).
+   Strides in elements: a camera ring's slot read in place. row_stride >=
+   cols; plane_stride >= rows row_stride when planes > 1. */
+PHASEUTILS_CPU_API int phaseutils_cpu_real_frame_u16(
+    const uint16_t *frame, size_t planes, size_t rows, size_t cols,
+    size_t plane_stride, size_t row_stride, const float *inverse, float *out);
+
+/* The band of a stack's rfft2 spectrum (planes x rows x cols, cols =
+   image_cols / 2 + 1) about the carrier, in an inverse DFT's order:
+   out[p, u, v] = scale spectrum[p, (carrier_row + du) mod rows,
+   (carrier_col + dv) mod cols] where du du + dv dv < limit, else 0, with du,
+   dv the signed frequencies of u, v (numpy's fftfreq(out_rows) out_rows ...)
+   and scale = out_rows out_cols / (rows image_cols), so that the inverse DFT
+   over out's size is the field on out's grid. */
+PHASEUTILS_CPU_API int phaseutils_cpu_demodulate_c64(
+    const float *spectrum, size_t planes, size_t rows, size_t cols,
+    size_t image_cols, int64_t carrier_row, int64_t carrier_col, int64_t limit,
+    size_t out_rows, size_t out_cols, float *out);
+
+/* The moments of a band in an inverse DFT's order (planes x rows x cols), per
+   plane: sum |S|, sum |S| du, sum |S| dv, du and dv as above, summed in
+   binary64 (moments: planes x PHASEUTILS_CPU_MOMENTS). */
+#define PHASEUTILS_CPU_MOMENTS 3
+PHASEUTILS_CPU_API int phaseutils_cpu_band_moments_c64(
+    const float *spectrum, size_t planes, size_t rows, size_t cols, double *moments);
+
+/* field[p, k] *= rotation[p], in place, for k < count. */
+PHASEUTILS_CPU_API int phaseutils_cpu_rotate_c64(
+    float *field, size_t planes, size_t count, const float *rotation);
+
+/* out[k] = atan2(im, re) of field[k] in float32, for k < count. */
+PHASEUTILS_CPU_API int phaseutils_cpu_angle_c64(const float *field, size_t count,
+                                                float *out);
+/* velocity (PhaseUtils/velocity.py, native/cpu/velocity.cpp). Planes are
+   rows x cols, C order; a vector field is 2 planes, x (along the columns)
+   then y (along the rows). */
+
+/* The phase gradient: out[0] = d phase / dx, out[1] = d phase / dy, at
+   spacing dx > 0. The step along each link is wrapped as np.unwrap does (less
+   the nearest multiple of 2 pi once over pi in size); a point's derivative is
+   the mean of its two links' steps over dx, one link's at an edge, as
+   np.gradient's. The field version takes the phase as atan2(im, re) of the
+   interleaved field and, if weighted is not 0, multiplies the gradient by
+   |field|. rows, cols >= 2 and rows cols <= INT32_MAX. */
+PHASEUTILS_CPU_API int phaseutils_cpu_phase_gradient_f32(
+    const float *phase, size_t rows, size_t cols, double dx, float *out);
+PHASEUTILS_CPU_API int phaseutils_cpu_field_gradient_c64(
+    const float *field, size_t rows, size_t cols, double dx, int weighted, float *out);
+
+/* In place on the rfft2 spectra of a real vector field (2 planes of rows x
+   (cols / 2 + 1) interleaved complex): each mode V becomes its part along k,
+   k (k . V) / |k|^2, and the mode k = 0 becomes 0; k is numpy's fftfreq
+   (rows) along y and rfftfreq(cols) along x, whose scale cancels. */
+PHASEUTILS_CPU_API int phaseutils_cpu_longitudinal_c64(float *spectrum, size_t rows,
+                                                       size_t cols);
+
+/* Radial sums about (cx, cy) (column, row): pixel (r, c) goes to bin
+   nearbyint(sqrt((r - cy)^2 + (c - cx)^2)) in binary64; sums[bin] gets its
+   values summed in binary64 and counts[bin], unless counts is null, its
+   pixels. bins must be above every corner's bin. */
+PHASEUTILS_CPU_API int phaseutils_cpu_radial_sum_f32(
+    const float *image, size_t rows, size_t cols, double cx, double cy, size_t bins,
+    double *sums, int64_t *counts);
+PHASEUTILS_CPU_API int phaseutils_cpu_radial_sum_f64(
+    const double *image, size_t rows, size_t cols, double cx, double cy, size_t bins,
+    double *sums, int64_t *counts);
+
+/* out[i] = sum over the lags of corr (rows x cols, zero lag at (rows / 2,
+   cols / 2)) of corr J0(k[i] d |lag|), |lag| in points, in binary64; the
+   lags of one |lag| are folded first. d > 0. */
+PHASEUTILS_CPU_API int phaseutils_cpu_bessel_sum(const double *corr, size_t rows,
+                                                 size_t cols, double d, const double *k,
+                                                 size_t nk, double *out);
+/* error_diffusion_dithering (PhaseUtils/SLM.py): rows x cols C-order image,
+   each pixel rounded to the nearest integer, ties to even, and its error
+   value - level diffused by the `entries` rows of diffusion_map, int32
+   (dx, dy, numerator, denominator) each, to pixel (y + dy, x + dx) times
+   numerator / denominator rounded to the image's type. A pixel's value is its
+   image value plus the errors it receives in the order a row-by-row scan
+   makes them, each added as error * weight, rounded at each operation: the
+   sequential scan's result, bit for bit, on any number of threads (the rows
+   run on the pool, each behind the rows it reads). Every entry has dy > 0, or
+   dy = 0 and dx > 0, and a non-zero denominator. out (rows x cols, not the
+   image) gets the levels. */
+PHASEUTILS_CPU_API int phaseutils_cpu_error_diffusion_f32(const float *image, size_t rows,
+                                                          size_t cols,
+                                                          const int32_t *diffusion_map,
+                                                          size_t entries, float *out);
+PHASEUTILS_CPU_API int phaseutils_cpu_error_diffusion_f64(const double *image, size_t rows,
+                                                          size_t cols,
+                                                          const int32_t *diffusion_map,
+                                                          size_t entries, double *out);
 #ifdef __cplusplus
 }
 #endif

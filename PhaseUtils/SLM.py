@@ -4,11 +4,15 @@ Created by Tangui Aladjidi at 19/03/2021
 """
 
 import math
-from functools import lru_cache
+from functools import cache, lru_cache
+from types import ModuleType
 from typing import Any
 
 import numba
 import numpy as np
+
+from . import kernels
+from .kernels import Backend
 
 # inv_sinc interpolates x(t), the root in [-pi, 0] of sin(x)/x = 1 - t**2,
 # linearly on INV_SINC_SAMPLES nodes uniform in t in [0, 1]: O(1) per value,
@@ -38,8 +42,24 @@ UINT8_MAX = 255
 # Default pixel value giving a 2pi phase shift: UINT8_MAX, so a pattern value
 # round(psi * cal_value) with psi in [0, 1] never wraps in the uint8 cast
 DEFAULT_CAL_VALUE = UINT8_MAX
-# Number of (m, n, theta, pitch) gratings kept by grating's cache
+# Number of (m, n, theta, pitch, backend) gratings kept by grating's cache
 GRATING_CACHE_SIZE = 10
+# The float dtype the patterns are computed in, per backend: float64 on numpy
+# (as before), float32 on the devices (design/native-build.md: the device
+# paths compute in float32; Metal has no float64)
+PATTERN_DTYPE = {
+    Backend.CPU: np.dtype(np.float64),
+    Backend.CUDA: np.dtype(np.float32),
+    Backend.METAL: np.dtype(np.float32),
+}
+# The float dtype error_diffusion_dithering gives an image that is neither
+# float32 nor float64, per backend (Metal has no float64)
+DITHER_DEFAULT_DTYPE = {
+    Backend.CPU: np.dtype(np.float64),
+    Backend.CUDA: np.dtype(np.float64),
+    Backend.METAL: np.dtype(np.float32),
+}
+TWO_PI = 2.0 * math.pi
 DIFFUSION_MAPS = {}
 DIFFUSION_MAPS["floyd-steinberg"] = np.array(
     [
@@ -216,19 +236,55 @@ def _inv_sinc(y: np.ndarray, x_nodes: np.ndarray) -> np.ndarray:
     return out
 
 
-def inv_sinc(y: np.ndarray) -> np.ndarray:
+@cache
+def _inv_sinc_table(backend: Backend) -> Any:
+    """INV_SINC_X as float32 on a device backend, uploaded once."""
+    return kernels.kernels_of(backend).from_host(INV_SINC_X.astype(np.float32))
+
+
+def _slm_kernels() -> ModuleType:
+    """PhaseUtils.kernels.slm, imported on first use (it loads the native library)."""
+    from .kernels import slm
+
+    return slm
+
+
+def _common_backend(*arrays: Any) -> Backend:
+    """Return the backend of arrays of one array library.
+
+    Raises:
+        TypeError: If they are not numpy, cupy or mlx arrays of one library.
+    """
+    backends = {kernels.backend_of(A) for A in arrays}
+    if len(backends) > 1:
+        raise TypeError(
+            "the arrays must come from one array library, not "
+            f"{sorted(backend.value for backend in backends)}"
+        )
+    else:
+        return backends.pop()
+
+
+def inv_sinc(y: Any) -> Any:
     """Inverse of sin(x)/x on x in [-pi, 0].
 
     Args:
-        y (np.ndarray): Values in [0, 1]. Values outside are clamped: below 0
-          gives -pi, above 1 gives 0.
+        y (Any): Values in [0, 1], a numpy (or array-like), cupy or mlx
+          array. Values outside are clamped: below 0 gives -pi, above 1
+          gives 0.
 
     Returns:
-        np.ndarray: x in [-pi, 0] such that sin(x)/x = y, as float64, with
-          the shape of y.
+        Any: x in [-pi, 0] such that sin(x)/x = y, with the shape and array
+          library of y: float64 on numpy, float32 on the devices.
     """
-    y = np.asarray(y, dtype=np.float64)
-    return _inv_sinc(y.ravel(), INV_SINC_X).reshape(y.shape)
+    backend = kernels.find_backend(y) or Backend.CPU
+    match backend:
+        case Backend.CPU:
+            y = np.asarray(y, dtype=np.float64)
+            return _inv_sinc(y.ravel(), INV_SINC_X).reshape(y.shape)
+        case _:
+            dev = kernels.kernels_of(backend)
+            return _slm_kernels().inv_sinc(dev, y, _inv_sinc_table(backend))
 
 
 def _check_cal_value(cal_value: float) -> None:
@@ -265,14 +321,26 @@ def _phase_amplitude(
     return out
 
 
+def _device_nanmax(backend: Backend, A: Any) -> Any:
+    """Return the largest value of a device array, NaN ignored, on the device."""
+    xp = kernels.kernels_of(backend).xp
+    match backend:
+        case Backend.CUDA:
+            return xp.nanmax(A)
+        case Backend.METAL:
+            return xp.max(xp.where(xp.isnan(A), -math.inf, A))
+        case _:
+            raise AssertionError(f"{backend} is not a device backend")
+
+
 def phase_amplitude(
-    amp: np.ndarray,
-    phase: np.ndarray,
-    grat: np.ndarray | None = None,
+    amp: Any,
+    phase: Any,
+    grat: Any | None = None,
     theta: int = 45,
     pitch: int = 8,
     cal_value: int = DEFAULT_CAL_VALUE,
-) -> np.ndarray:
+) -> Any:
     """Function to generate SLM pattern with given amplitude and phase
     Based on Bolduc et al. Exact solution to simultaneous intensity and
     phase encryption with a single phase-only hologram
@@ -280,13 +348,17 @@ def phase_amplitude(
 
     The first diffraction order of the pattern has amplitude
     amp / (max(amp) + AMP_NORM_EPS) and phase `phase` (up to a constant).
-    The inputs are not modified; integer arrays are accepted.
+    The inputs are not modified; integer arrays are accepted. numpy runs in
+    float64; cupy and mlx run one float32 kernel (shared_source/slm.h), the
+    grating of their backend cached on the device.
 
     Args:
-        amp (np.ndarray): Amplitude mask (not intensity), any real dtype.
-        phase (np.ndarray): Phase mask in rad, same shape as amp.
-        grat (np.ndarray, optional): Grating in units of its period, same
-          shape as amp. Defaults to grating(*amp.shape, theta, pitch).
+        amp (Any): Amplitude mask (not intensity), any real dtype: a numpy,
+          cupy or mlx array.
+        phase (Any): Phase mask in rad, same shape and array library as amp.
+        grat (Any, optional): Grating in units of its period, same shape and
+          array library as amp. Defaults to grating(*amp.shape, theta, pitch)
+          of amp's backend.
         theta (int, optional): Angle of the grating in degrees, used when
           grat is None. Defaults to 45.
         pitch (int, optional): Period of the grating in px, used when grat
@@ -295,51 +367,69 @@ def phase_amplitude(
           dephasing on the SLM, in (0, 255]. Defaults to 255.
 
     Returns:
-        np.ndarray: The uint8 phase mask to display on the SLM
+        Any: The uint8 phase mask to display on the SLM, of amp's library.
 
     Raises:
         ValueError: If the shapes of amp, phase and grat differ, or cal_value
           is outside (0, 255].
+        TypeError: If the arrays come from different array libraries.
     """
     if amp.shape != phase.shape:
         raise ValueError(
             f"Shape mismatch between amp {amp.shape} and phase {phase.shape}"
         )
     _check_cal_value(cal_value)
+    backend = _common_backend(amp, phase)
     if grat is None:
-        grat = grating(*amp.shape, theta, pitch)
+        grat = grating(*amp.shape, theta, pitch, backend=backend)
     elif grat.shape != amp.shape:
         raise ValueError(
             f"Shape mismatch between grat {grat.shape} and amp {amp.shape}"
         )
-    # normalised below 1, the domain of inv_sinc, into a new array
-    x_amp = inv_sinc(amp / (np.nanmax(amp) + AMP_NORM_EPS))
-    psi = _phase_amplitude(x_amp, phase, grat)
-    return np.round(psi * cal_value).astype(np.uint8)
+    else:
+        _common_backend(amp, grat)
+    match backend:
+        case Backend.CPU:
+            # normalised below 1, the domain of inv_sinc, into a new array
+            x_amp = inv_sinc(amp / (np.nanmax(amp) + AMP_NORM_EPS))
+            psi = _phase_amplitude(x_amp, phase, grat)
+            return np.round(psi * cal_value).astype(np.uint8)
+        case _:
+            return _slm_kernels().phase_amplitude(
+                kernels.kernels_of(backend),
+                amp,
+                phase,
+                grat,
+                _inv_sinc_table(backend),
+                _device_nanmax(backend, amp),
+                AMP_NORM_EPS,
+                cal_value,
+            )
 
 
 def phase_only(
-    intensity: np.ndarray,
-    phase: np.ndarray,
+    intensity: Any,
+    phase: Any,
     theta: int = 45,
     pitch: int = 8,
     cal_value: int = DEFAULT_CAL_VALUE,
-) -> np.ndarray:
+) -> Any:
     """Function to generate SLM pattern with only phase
 
-    The inputs are not modified; integer arrays are accepted.
+    The inputs are not modified; integer arrays are accepted. numpy runs in
+    float64; cupy and mlx run one float32 kernel (shared_source/slm.h).
 
     Args:
-        intensity (np.ndarray): Intensity mask, only checked against the
-          shape of phase: a phase-only pattern does not use it.
-        phase (np.ndarray): Phase mask in rad
+        intensity (Any): Intensity mask, only checked against the shape of
+          phase: a phase-only pattern does not use it.
+        phase (Any): Phase mask in rad, a numpy, cupy or mlx array.
         theta (int, optional): Angle of the grating in degrees. Defaults to 45.
         pitch (int, optional): Period of the grating in px. Defaults to 8.
         cal_value (int, optional): Pixel value corresponding to a 2pi
           dephasing on the SLM, in (0, 255]. Defaults to 255.
 
     Returns:
-        np.ndarray: The uint8 phase mask to display on the SLM,
+        Any: The uint8 phase mask to display on the SLM, of phase's library,
           floor(Mod(phase + 2pi grat, 2pi) / 2pi * cal_value)
 
     Raises:
@@ -352,28 +442,35 @@ def phase_only(
             f"{phase.shape}"
         )
     _check_cal_value(cal_value)
-    grat = grating(*phase.shape, theta, pitch)
-    phase_map = np.mod(phase + 2.0 * np.pi * grat, 2.0 * np.pi)
-    return np.floor(phase_map / (2.0 * np.pi) * cal_value).astype(np.uint8)
+    backend = kernels.backend_of(phase)
+    grat = grating(*phase.shape, theta, pitch, backend=backend)
+    match backend:
+        case Backend.CPU:
+            phase_map = np.mod(phase + 2.0 * np.pi * grat, 2.0 * np.pi)
+            return np.floor(phase_map / (2.0 * np.pi) * cal_value).astype(np.uint8)
+        case _:
+            return _slm_kernels().phase_only(
+                kernels.kernels_of(backend), phase, grat, cal_value
+            )
 
 
-@lru_cache(maxsize=10)
-@numba.njit(cache=True, parallel=True, boundscheck=False)
-def mgrid(m: int, n: int):
-    """Numba compatible mgrid in i,j indexing style
+def mgrid(m: int, n: int, *, backend: Backend = Backend.CPU) -> tuple[Any, Any]:
+    """mgrid in i,j indexing style, on a backend
 
     Args:
         m (int) : size along i axis
         n (int) : size along j axis
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
+
     Returns:
-        np.ndarray: xx, yy like numpy's meshgrid
+        tuple: yy, xx, int64 (m, n) arrays like numpy's
+          meshgrid(indexing="ij")
     """
-    xx = np.empty((m, n), dtype=np.uint64)
-    yy = np.empty((m, n), dtype=np.uint64)
-    for i in numba.prange(m):
-        for j in numba.prange(n):
-            xx[i, j] = j
-            yy[i, j] = i
+    dev = kernels.kernels_of(backend)
+    rows = dev.cast(dev.xp.arange(m), np.int64)
+    cols = dev.cast(dev.xp.arange(n), np.int64)
+    yy, xx = dev.xp.meshgrid(rows, cols, indexing="ij")
     return yy, xx
 
 
@@ -391,11 +488,19 @@ def _grating(m: int, n: int, theta: float, pitch: int) -> np.ndarray:
 
 
 @lru_cache(maxsize=GRATING_CACHE_SIZE)
-def grating(m: int, n: int, theta: float = 90, pitch: int = 8) -> np.ndarray:
+def grating(
+    m: int,
+    n: int,
+    theta: float = 90,
+    pitch: int = 8,
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Generates a grating of size (m, n)
 
-    The array is cached and shared between calls, so it is read-only: copy
-    it before modifying it.
+    The array is cached and shared between calls, so it is read-only (numpy,
+    mlx) or must be treated as such (cupy): copy it before modifying it. A
+    device's is numpy's, uploaded once.
 
     Args:
         m (int): Size along i axis
@@ -403,18 +508,36 @@ def grating(m: int, n: int, theta: float = 90, pitch: int = 8) -> np.ndarray:
         theta (float, optional): Angle of the grating in degrees.
           Defaults to 90.
         pitch (int, optional): Pixel pitch. Defaults to 8.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: Read-only float32 array
-          ((cos(theta) i + sin(theta) j) mod pitch) / pitch
+        Any: float32 array ((cos(theta) i + sin(theta) j) mod pitch) / pitch
     """
-    out = _grating(m, n, theta, pitch)
-    out.setflags(write=False)
-    return out
+    match backend:
+        case Backend.CPU:
+            out = _grating(m, n, theta, pitch)
+            out.setflags(write=False)
+            return out
+        case _:
+            host = grating(m, n, theta, pitch)
+            return kernels.kernels_of(backend).from_host(host)
 
 
-@numba.njit(fastmath=True, cache=True, boundscheck=False)
-def error_diffusion_dithering(ni, diff_map=DIFFUSION_MAPS["floyd-steinberg"]):
+def _dither_dtype(image: Any, backend: Backend) -> np.dtype:
+    """The float dtype error_diffusion_dithering returns for an image."""
+    # mlx names its dtypes "mlx.core.float32"
+    name = str(image.dtype).rsplit(".", 1)[-1]
+    match name:
+        case "float32" | "float64":
+            return np.dtype(name)
+        case _:
+            return DITHER_DEFAULT_DTYPE[backend]
+
+
+def error_diffusion_dithering(
+    image: Any, diff_map: np.ndarray = DIFFUSION_MAPS["floyd-steinberg"]
+) -> Any:
     """Perform image dithering by error diffusion method.
 
     Reference:
@@ -426,6 +549,15 @@ def error_diffusion_dithering(ni, diff_map=DIFFUSION_MAPS["floyd-steinberg"]):
     on the right and below according to the formulas below.
     This works nicely for most static pictures, but causes
     an avalanche of jittering artifacts if used in animation.
+
+    Each pixel is rounded to the nearest integer (ties to even) and its
+    error times numerator / denominator (rounded to the image's dtype) is
+    added to the pixels the map names, in the order of a row-by-row scan.
+    libphaseutils_cpu runs the rows in parallel, each behind those it reads,
+    bit for bit the sequential scan; cupy and mlx images are dithered there
+    and copied back: faster than a one-group wavefront kernel, measured at
+    1200x1920 in float32 (7.7 against 10.6 ms on an RTX 3050 with a
+    4-core Ryzen, 3.6 against 13.3 ms on Apple Metal).
 
     Floyd-Steinberg:
 
@@ -480,30 +612,57 @@ def error_diffusion_dithering(ni, diff_map=DIFFUSION_MAPS["floyd-steinberg"]):
               1
 
     Args:
-        image (np.ndarray): The image to apply error
-          diffusion dithering to.
-        diff_map (np.ndarray): The error diffusion map to use.
+        image (Any): The 2-D image to dither, a numpy, cupy or mlx array; it
+          is not modified.
+        diff_map (np.ndarray): The error diffusion map to use, rows dx, dy,
+          numerator, denominator with dy > 0, or dy = 0 and dx > 0.
+
     Returns:
-        ni (np.ndarray): The error diffusion dithered array.
+        Any: The dithered image, a new array of image's library: float32 or
+          float64 as image, else float64 (float32 on mlx).
+
+    Raises:
+        ValueError: If image is not 2-D or diff_map diffuses backwards.
     """
-    for y in range(ni.shape[0]):
-        for x in range(ni.shape[1]):
-            old_pixel = ni[y, x]
-            new_pixel = np.round(old_pixel)
-            quantization_error = old_pixel - new_pixel
-            ni[y, x] = new_pixel
-            for dx, dy, diffusion_coeff0, diffusion_coeff1 in diff_map:
-                xn, yn = x + dx, y + dy
-                if (0 <= xn < ni.shape[1]) and (0 <= yn < ni.shape[0]):
-                    ni[yn, xn] += (
-                        quantization_error * diffusion_coeff0 / diffusion_coeff1
-                    )
-    return ni
+    if len(image.shape) != 2:
+        raise ValueError(
+            f"error_diffusion_dithering takes a 2-D image, not {image.shape}"
+        )
+    backend = kernels.backend_of(image)
+    dev = kernels.kernels_of(backend)
+    host = np.asarray(dev.to_host(image), dtype=_dither_dtype(image, backend))
+    return dev.from_host(_slm_kernels().error_diffusion(host, diff_map))
+
+
+def _axes(m: int, n: int, backend: Backend) -> tuple[ModuleType, Any, Any]:
+    """Return a backend's kernels module and its (m, 1) row and (1, n) column
+    indices, in PATTERN_DTYPE."""
+    dev = kernels.kernels_of(backend)
+    dtype = PATTERN_DTYPE[backend]
+    rows = dev.cast(dev.xp.arange(m), dtype).reshape(m, 1)
+    cols = dev.cast(dev.xp.arange(n), dtype).reshape(1, n)
+    return dev, rows, cols
+
+
+def _wrap(phi: Any, xp: ModuleType) -> Any:
+    """phi wrapped to (-pi, pi], as np.angle(np.exp(1j * phi))."""
+    return phi - TWO_PI * xp.ceil((phi - math.pi) / TWO_PI)
+
+
+def _square(A: Any) -> Any:
+    """A * A: exact where MLX's A**2 (a pow) is not."""
+    return A * A
 
 
 def circle(
-    m: int, n: int, R: int | float, width: int | float = 20, value: int = 255
-) -> np.ndarray:
+    m: int,
+    n: int,
+    R: int | float,
+    width: int | float = 20,
+    value: int = 255,
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Draws a circle
 
     Args:
@@ -512,22 +671,26 @@ def circle(
         R (int): Radius in px
         width (int, optional): Width of the circle in px. Defaults to 20.
         value (int, optional): Value inside the circle. Defaults to 255.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: _description_
+        Any: uint8 array, value where R - width / 2 < r < R + width / 2 with
+          r the distance to (m // 2, n // 2), 0 elsewhere
     """
-    Y, X = np.mgrid[0:m, 0:n]
-    X -= n // 2
-    Y -= m // 2
-    out = np.zeros_like(X, dtype="uint8")
-    Radii = np.sqrt(X**2 + Y**2)
-    cond = Radii > (R - width / 2)
-    cond &= Radii < (R + width / 2)
-    out[cond] = value
-    return out
+    dev, ii, jj = _axes(m, n, backend)
+    x, y = jj - n // 2, ii - m // 2
+    r2 = x * x + y * y
+    inner, outer = R - width / 2, R + width / 2
+    # r > inner and r < outer, compared squared: exact for integer r**2
+    lower = inner * inner if inner >= 0 else -1.0
+    upper = outer * outer if outer > 0 else 0.0
+    return dev.cast(dev.xp.where((r2 > lower) & (r2 < upper), value, 0), np.uint8)
 
 
-def disk(m: int, n: int, R: int, value: int = 255) -> np.ndarray:
+def disk(
+    m: int, n: int, R: int, value: int = 255, *, backend: Backend = Backend.CPU
+) -> Any:
     """Draws a disk
 
     Args:
@@ -535,46 +698,48 @@ def disk(m: int, n: int, R: int, value: int = 255) -> np.ndarray:
         n (int): Size in j
         R (int): Radius in px
         value (int, optional): Value inside the circle. Defaults to 255.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: _description_
+        Any: uint8 array, value where the distance to (m / 2, n / 2) is
+          below R, 0 elsewhere
     """
-    ii, jj = np.mgrid[0:m, 0:n]
-    jj = jj - n / 2
-    ii = ii - m / 2
-    out = np.zeros_like(ii, dtype="uint8")
-    Radii = np.sqrt(ii**2 + jj**2)
-    cond = Radii < R
-    out[cond] = value
-    return out
+    dev, ii, jj = _axes(m, n, backend)
+    x, y = jj - n / 2, ii - m / 2
+    r2 = x * x + y * y
+    upper = R * R if R > 0 else 0.0
+    return dev.cast(dev.xp.where(r2 < upper, value, 0), np.uint8)
 
 
 def hyper_gaussian(
-    m: int, n: int, R: int, k: float, value: int = 255
-) -> np.ndarray:
+    m: int,
+    n: int,
+    R: int,
+    k: float,
+    value: int = 255,
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Draw a hypergaussian.
 
     Args:
         m (int): Size in i
         n (int): Size in j
         R (int): Radius in px
-        value (int, optional): Value inside the circle. Defaults to 255.
+        k (float): Order: exp(-(r / R)**k)
+        value (int, optional): Unused, kept for the signature.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The beam profile.
+        Any: The beam profile exp(-(r / R)**k), r the distance to
+          (m / 2, n / 2).
     """
-    ii, jj = np.mgrid[0:m, 0:n]
-    jj = jj - n / 2
-    ii = ii - m / 2
-    Radii = np.sqrt(ii**2 + jj**2)
-    out = np.exp(-(Radii**k) / R**k)
-    return out
-
-
-def _band(centre: int, width: int) -> slice:
-    """Slice of the `width` indices from centre - width // 2, clipped at 0."""
-    start = centre - width // 2
-    return slice(max(start, 0), max(start + width, 0))
+    dev, ii, jj = _axes(m, n, backend)
+    x, y = jj - n / 2, ii - m / 2
+    radii = dev.xp.sqrt(x * x + y * y)
+    return dev.xp.exp(-((radii / R) ** k))
 
 
 def cross(
@@ -583,7 +748,9 @@ def cross(
     i0: int | None = None,
     j0: int | None = None,
     width: int = 2,
-) -> np.ndarray:
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Defines a cross pattern for alignment
 
     Args:
@@ -592,58 +759,72 @@ def cross(
         i0 (int, optional): Row of the horizontal bar. Defaults to m // 2.
         j0 (int, optional): Column of the vertical bar. Defaults to n // 2.
         width (int, optional): Width of the cross in px. Defaults to 2.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: uint8 array, 1 on the rows i0 - width // 2 to
+        Any: uint8 array, 1 on the rows i0 - width // 2 to
           i0 - width // 2 + width - 1 and on the same columns around j0,
           0 elsewhere
     """
     i0 = m // 2 if i0 is None else i0
     j0 = n // 2 if j0 is None else j0
-    out = np.zeros((m, n), dtype="uint8")
-    out[_band(i0, width), :] = 1
-    out[:, _band(j0, width)] = 1
-    return out
+    dev, ii, jj = _axes(m, n, backend)
+    row0, col0 = i0 - width // 2, j0 - width // 2
+    rows = (ii >= row0) & (ii < row0 + width)
+    cols = (jj >= col0) & (jj < col0 + width)
+    return dev.cast(rows | cols, np.uint8)
 
 
-def snake_instability(m: int, n: int) -> np.ndarray:
+def snake_instability(m: int, n: int, *, backend: Backend = Backend.CPU) -> Any:
     """Defines a phase slip to observe the snake instability phenomena
 
     Args:
         m (int): Size in i
         n (int): Size in j
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        Any: The phase mask to display on the SLM: pi on the rows from
+          m // 2, 0 above
     """
-    out = np.ones((m, n), dtype=float)
-    # out[x0-width//2:x0+width//2, :] = 1
-    out[int(m / 2) :, :] = -1
-    return np.angle(out)
+    dev, ii, jj = _axes(m, n, backend)
+    out = dev.xp.where((ii >= m // 2) & (jj >= 0), math.pi, 0.0)
+    return dev.cast(out, PATTERN_DTYPE[backend])
 
 
-def checkerboard(m: int, n: int, gridsize: int = 20) -> np.ndarray:
+def checkerboard(
+    m: int, n: int, gridsize: int = 20, *, backend: Backend = Backend.CPU
+) -> Any:
     """Defines a square checkerboard pattern for camera alignment
 
     Args:
         m (int): Size of the pattern in i
         n (int): Size of the pattern in j
         gridsize (int, optional): Size of the board squares. Defaults to 20.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        Any: bool array, True on the squares (i // gridsize + j // gridsize)
+          odd
     """
-    x = np.zeros((m, n), dtype=bool)
-    X, Y = np.mgrid[0:m, 0:n]
-    condx = X % (2 * gridsize) < gridsize
-    condy = Y % (2 * gridsize) < gridsize
-    x[np.logical_xor(condx, condy)] = True
-    return x
+    _, ii, jj = _axes(m, n, backend)
+    condx = ii % (2 * gridsize) < gridsize
+    condy = jj % (2 * gridsize) < gridsize
+    return condx != condy
 
 
 def vortex(
-    m: int, n: int, i: int | float, j: int | float, ll: int
-) -> np.ndarray:
+    m: int,
+    n: int,
+    i: int | float,
+    j: int | float,
+    ll: int,
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Defines a vortex phase pattern
 
     Args:
@@ -651,49 +832,55 @@ def vortex(
         n (int): Size of the pattern in j
         i (int): i position of vortex
         j (int): j position of vortex
-        l (int): Charge of vortex
+        ll (int): Charge of vortex
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        Any: The phase mask to display on the SLM, ll * arctan2(j' - j,
+          i' - i) wrapped to (-pi, pi], 0 at the core
     """
-    ii, jj = np.mgrid[0:m, 0:n]
-    out = np.angle((ii - i + 1j * (jj - j)) ** ll)
-    out[np.isnan(out)] = 0
-    return out
+    dev, ii, jj = _axes(m, n, backend)
+    return _wrap(ll * dev.xp.arctan2(jj - j, ii - i), dev.xp)
 
 
 def jrs(
-    m: int, n: int, y0: int | float, x0: int | float, Mach: float, xi: float
-) -> tuple[np.ndarray, np.ndarray]:
+    m: int,
+    n: int,
+    y0: int | float,
+    x0: int | float,
+    Mach: float,
+    xi: float,
+    *,
+    backend: Backend = Backend.CPU,
+) -> tuple[Any, Any]:
     """Define a JRS phase pattern
 
     Args:
         m (int): Size of the pattern in i
         n (int): Size of the pattern in j
-        i (int): i position of center
-        j (int): j position of center
-        l (int): size of jrs
-        velo (float): velocity of the jrs
+        y0 (float): i position of center
+        x0 (float): j position of center
+        Mach (float): velocity of the jrs over the speed of sound
+        xi (float): healing length in px
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        tuple: The amplitude and the phase mask to display on the SLM
     """
-    y, x = np.mgrid[0:m, 0:n]
+    dev, y, x = _axes(m, n, backend)
     x = x - x0
     y = y - y0
-    eps = np.sqrt(1 - Mach**2)
+    eps = math.sqrt(1 - Mach**2)
+    y2, x2 = y * y, x * x
+    denominator = 3 / 2 + eps**4 * y2 / xi**2 + eps**2 * x2 / xi**2
     amp = 1 - 4 * eps**2 * (
-        (3 / 2 + eps**4 * y**2 / xi**2 - eps**2 * x**2 / xi**2)
-        / (3 / 2 + eps**4 * y**2 / xi**2 + eps**2 * x**2 / xi**2) ** 2
+        (3 / 2 + eps**4 * y2 / xi**2 - eps**2 * x2 / xi**2)
+        / (denominator * denominator)
     )
-    amp = np.sqrt(amp)
-    phi = (
-        -2
-        * np.sqrt(2)
-        * eps
-        * (eps * x / xi)
-        / (3 / 2 + eps**4 * y**2 / xi**2 + eps**2 * x**2 / xi**2)
-    )
+    amp = dev.xp.sqrt(amp)
+    phi = -2 * math.sqrt(2) * eps * (eps * x / xi) / denominator
     return amp, phi
 
 
@@ -706,7 +893,8 @@ def black_hole_phase_profile(
     *,
     r_velocity: float,
     SLM_pitch: float = 8e-6,
-) -> np.ndarray:
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Defines a 2D Kerr rotating black hole profile
 
     Phase ll * atan2(y, x) - 2pi sqrt(r / r_velocity), with x, y in m from
@@ -720,29 +908,26 @@ def black_hole_phase_profile(
         ll (int): Charge of the vortex
         r_velocity (float): Length scale of the radial phase in m, > 0
         SLM_pitch (float): Pixel pitch of the SLM in m
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        Any: The phase mask to display on the SLM, wrapped to (-pi, pi]
 
     Raises:
         ValueError: If r_velocity <= 0.
     """
     if r_velocity <= 0:
         raise ValueError(f"r_velocity must be > 0, got {r_velocity}")
-    XX, YY = np.meshgrid(
-        (np.arange(n) - n / 2) * SLM_pitch,
-        (np.arange(m) - m / 2) * SLM_pitch,
-    )
-    XX = XX - x_center * SLM_pitch
-    YY = YY - y_center * SLM_pitch
-    vortex_phase = np.arctan2(YY, XX)
-    r = np.sqrt(XX**2.0 + YY**2.0)
-    radial_velocity = -2.0 * np.pi * np.sqrt(r / r_velocity)
-    phase_temp = np.exp(1j * vortex_phase * ll + 1j * radial_velocity)
-    return np.angle(phase_temp)
+    dev, ii, jj = _axes(m, n, backend)
+    XX = (jj - n / 2) * SLM_pitch - x_center * SLM_pitch
+    YY = (ii - m / 2) * SLM_pitch - y_center * SLM_pitch
+    vortex_phase = dev.xp.arctan2(YY, XX)
+    r = dev.xp.sqrt(XX * XX + YY * YY)
+    radial_velocity = -2.0 * math.pi * dev.xp.sqrt(r / r_velocity)
+    return _wrap(vortex_phase * ll + radial_velocity, dev.xp)
 
 
-@numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
 def bragg_density_profile(
     m: int,
     n: int,
@@ -750,7 +935,9 @@ def bragg_density_profile(
     alpha: float = 0.1,
     SLM_pitch: float = 8.0e-6,
     width: int = 250,
-):
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Generates a density modulation in cos(kp*xx)
 
     Args:
@@ -760,18 +947,18 @@ def bragg_density_profile(
         alpha (float, optional): Modulation depth. Defaults to 0.1.
         SLM_pitch (float, optional): SLM pixel pitch in m. Defaults to 8.0e-6
         width (int, optional): Width of the strip pattern on the SLM in pixels
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
+
+    Returns:
+        Any: 1 - alpha (1 + cos(2 pi kp j SLM_pitch)) / 2 on the `width` rows
+          from m // 2 - width // 2 (clipped at row 0), 0 elsewhere
     """
-    inten = np.ones((m, n))
-    for i in numba.prange(m):
-        for j in numba.prange(n):
-            inten[i, j] -= (
-                alpha * (1 + np.cos(2 * np.pi * kp * j * SLM_pitch)) / 2
-            )
-    # keep the `width` rows from m // 2 - width // 2, clipped at row 0
+    dev, ii, jj = _axes(m, n, backend)
+    inten = 1 - alpha * (1 + dev.xp.cos(2 * math.pi * kp * jj * SLM_pitch)) / 2
     start = m // 2 - width // 2
-    inten[0 : max(start, 0), :] = 0
-    inten[start + width :, :] = 0
-    return inten
+    out = dev.xp.where((ii >= start) & (ii < start + width), inten, 0.0)
+    return dev.cast(out, PATTERN_DTYPE[backend])
 
 
 def codify_two_values(
@@ -783,7 +970,9 @@ def codify_two_values(
     max_value: float = 2.0 * np.pi,
     x_shift: int = 0,
     y_shift: int = 0,
-) -> np.ndarray:
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Defines a two value codification for the extreme learning machines
 
     Args:
@@ -798,27 +987,33 @@ def codify_two_values(
                        Default is 0
         y_shift (int): Shift to apply along the y coordinate to the phase mask.
                        Default is 0
-        alpha (float): modulation effect
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The phase mask to display on the SLM
+        Any: The phase mask to display on the SLM: f1 max_value on the left
+          half of the 2 size x 2 size square about the centre (shifted), f2
+          max_value on its right half, wrapped to (-pi, pi], 0 elsewhere
     """
-
-    unit_codification = np.array([[f1, f2], [f1, f2]])
-    expanded_codification = np.kron(unit_codification, np.ones((size, size)))
-    mask = np.zeros((m, n))
-    mask[
-        int(m / 2 - size - y_shift) : int(m / 2 + size - y_shift),
-        int(n / 2 - size - x_shift) : int(n / 2 + size - x_shift),
-    ] = expanded_codification
-
-    phase_temp = np.exp(1j * mask * max_value)
-    return np.angle(phase_temp)
+    dev, ii, jj = _axes(m, n, backend)
+    top, bottom = int(m / 2 - size - y_shift), int(m / 2 + size - y_shift)
+    left, right = int(n / 2 - size - x_shift), int(n / 2 + size - x_shift)
+    rows = (ii >= top) & (ii < bottom)
+    first = rows & (jj >= left) & (jj < left + size)
+    second = rows & (jj >= left + size) & (jj < right)
+    mask = dev.xp.where(first, f1, dev.xp.where(second, f2, 0.0))
+    return dev.cast(_wrap(mask * max_value, dev.xp), PATTERN_DTYPE[backend])
 
 
 def hyberbolic_tangent(
-    m: int, n: int, width: float, contrast: float = 1, angle: float = 0
-) -> np.ndarray:
+    m: int,
+    n: int,
+    width: float,
+    contrast: float = 1,
+    angle: float = 0,
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Generate a hyberbolic tangent profile.
     This generates a smoothed jump from 1-contrast to contrast
     using a tanh function.
@@ -831,15 +1026,16 @@ def hyberbolic_tangent(
         Defaults to 1.
         angle (float, optional): Angle of the transition zone.
         Defaults to 0 (vertical).
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
     """
-    angle = np.pi * angle / 180
-    y, x = mgrid(m, n)
+    angle = math.pi * angle / 180
+    dev, y, x = _axes(m, n, backend)
     x = x - n / 2.0
     y = y - m / 2.0
-    jump = np.tanh(np.cos(angle) * x / width + np.sin(angle) * y / width)
+    jump = dev.xp.tanh(math.cos(angle) * x / width + math.sin(angle) * y / width)
     jump = (jump + 1) / 2
-    jump = 1 - contrast + contrast * jump
-    return jump
+    return 1 - contrast + contrast * jump
 
 
 def hyberbolic_tangent_2d(
@@ -849,7 +1045,9 @@ def hyberbolic_tangent_2d(
     angle: float = 90,
     pos: tuple = (0, 0),
     xi: float = 1,
-) -> np.ndarray:
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Generate a 2d hyberbolic tangent profile.
     This generates a smoothed jump from 1-contrast to contrast
     using a tanh function.
@@ -857,31 +1055,35 @@ def hyberbolic_tangent_2d(
     Args:
         m (int): Height of the pattern
         n (int): Width of the pattern
-        width (float): Width of the transition zone
         contrast (float, optional): Height difference between the two zones.
         Defaults to 1.
         angle (float, optional): Angle of the transition zone.
-        Defaults to 0 (vertical).
+        Defaults to 90.
+        pos (tuple, optional): Shift (x, y) of the centre in px.
+        xi (float, optional): Width of the transition zone.
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
     """
-    angle = np.pi * angle / 180
-    y, x = mgrid(m, n)
+    angle = math.pi * angle / 180
+    dev, y, x = _axes(m, n, backend)
     x = x - n / 2.0 + pos[0]
     y = y - m / 2.0 + pos[1]
-    jump = np.tanh(
-        np.sqrt(
-            (np.cos(angle) * x + np.sin(angle) * y) ** 2
-            + (np.cos(angle) * x - np.sin(angle) * y) ** 2
-        )
-        / (np.sqrt(2) * xi)
+    c, s = math.cos(angle), math.sin(angle)
+    jump = dev.xp.tanh(
+        dev.xp.sqrt(_square(c * x + s * y) + _square(c * x - s * y)) / (math.sqrt(2) * xi)
     )
-    # jump = (jump + 1) / 2
-    jump = np.ones((m, n)) - contrast + contrast * jump
-    return jump
+    return 1 - contrast + contrast * jump
 
 
 def lens(
-    m: int, n: int, f: float, d: float = 8e-6, wvl: float = 780e-9
-) -> np.ndarray:
+    m: int,
+    n: int,
+    f: float,
+    d: float = 8e-6,
+    wvl: float = 780e-9,
+    *,
+    backend: Backend = Backend.CPU,
+) -> Any:
     """Lens phase profile.
 
     Args:
@@ -890,24 +1092,48 @@ def lens(
         f (float): Focal length in m
         d (float): Pixel pitch of the slm in m
         wvl (float): Wavelength in m
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
 
     Returns:
-        np.ndarray: The lens phase profile
+        Any: The lens phase profile pi r^2 / (wvl f), wrapped to (-pi, pi]
     """
-    x = (np.arange(n) - n / 2) * d
-    y = (np.arange(m) - m / 2) * d
-    X, Y = np.meshgrid(x, y)
-    return np.angle(np.exp(1j * 2 * np.pi * (X**2 + Y**2) / (2 * f * wvl)))
+    dev, ii, jj = _axes(m, n, backend)
+    x = (jj - n / 2) * d
+    y = (ii - m / 2) * d
+    return _wrap(TWO_PI * (x * x + y * y) / (2 * f * wvl), dev.xp)
 
 
-def smooth_ring(m, n, ell, p, r0, dr) -> tuple[Any, Any]:
-    y, x = mgrid(m, n)
+def smooth_ring(
+    m: int,
+    n: int,
+    ell: int,
+    p: float,
+    r0: float,
+    dr: float,
+    *,
+    backend: Backend = Backend.CPU,
+) -> tuple[Any, Any]:
+    """Ring of charge ell and radial phase p r.
+
+    Args:
+        m (int): Rows
+        n (int): Cols
+        ell (int): Azimuthal charge
+        p (float): Radial phase gradient in rad / px
+        r0 (float): Ring radius in px
+        dr (float): Ring width in px
+        backend (Backend, optional): Array library of the result. Defaults
+          to numpy.
+
+    Returns:
+        tuple: The amplitude exp(-(r - r0)^2 / (dr / 2)^2) and the phase
+          ell theta + p r wrapped to (-pi, pi], about (m / 2, n / 2)
+    """
+    dev, y, x = _axes(m, n, backend)
     x = x - n / 2
     y = y - m / 2
-    r = np.hypot(x, y)
-    theta = np.arctan2(y, x)
-    t_field = np.exp(1j * (ell * theta + p * r))
-    t_field = t_field * np.exp(-((r - r0) ** 2) / (dr / 2) ** 2)
-    Amp = np.abs(t_field)
-    Phase = np.angle(t_field)
-    return Amp, Phase
+    r = dev.xp.sqrt(x * x + y * y)
+    theta = dev.xp.arctan2(y, x)
+    amp = dev.xp.exp(-_square(r - r0) / (dr / 2) ** 2)
+    return amp, _wrap(ell * theta + p * r, dev.xp)

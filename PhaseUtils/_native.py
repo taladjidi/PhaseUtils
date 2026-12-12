@@ -15,7 +15,7 @@ from pathlib import Path
 
 # The ABI each library must report, as #define PHASEUTILS_<NAME>_ABI_VERSION in
 # native/<name>/include/phaseutils_<name>.h. Raised together with the header.
-ABI_VERSIONS = {"cpu": 3}
+ABI_VERSIONS = {"cpu": 4}
 # Searched instead of the package when set: a build of one's own.
 LIB_DIR_ENV = "PHASEUTILS_NATIVE_LIB_DIR"
 # Where CMake installs the libraries in the package (PHASEUTILS_LIB_INSTALL_DIR

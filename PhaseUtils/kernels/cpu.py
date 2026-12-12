@@ -2,10 +2,12 @@
 
 Its kernels run on the library's own thread pool; ctypes releases the GIL for
 the call. A feature binds its functions with ``bind`` and checks their
-statuses with ``check`` (kernels/__init__.py has the API).
+statuses with ``check`` (kernels/__init__.py has the API). The library is
+loaded on first use, not on import.
 """
 
 import ctypes
+import functools
 from collections.abc import Callable
 
 import numpy as np
@@ -16,11 +18,17 @@ from .. import _native
 xp = np
 fft = scipy.fft
 
-_LIB = _native.load_library("cpu")
-_LIB.phaseutils_cpu_threads.argtypes = ()
-_LIB.phaseutils_cpu_threads.restype = ctypes.c_int
-_LIB.phaseutils_cpu_set_threads.argtypes = (ctypes.c_int,)
-_LIB.phaseutils_cpu_set_threads.restype = ctypes.c_int
+
+@functools.cache
+def library() -> ctypes.CDLL:
+    """Return libphaseutils_cpu, loaded (and its ABI checked) on the first call."""
+    lib = _native.load_library("cpu")
+    lib.phaseutils_cpu_threads.argtypes = ()
+    lib.phaseutils_cpu_threads.restype = ctypes.c_int
+    lib.phaseutils_cpu_set_threads.argtypes = (ctypes.c_int,)
+    lib.phaseutils_cpu_set_threads.restype = ctypes.c_int
+    return lib
+
 
 # What each status of include/phaseutils_cpu.h means.
 _NATIVE_STATUS = {
@@ -32,7 +40,7 @@ _NATIVE_STATUS = {
 
 def bind(name: str, *argtypes) -> Callable:
     """Return the library's function ``name``, typed for ctypes, returning a status."""
-    function = getattr(_LIB, name)
+    function = getattr(library(), name)
     function.argtypes = argtypes
     function.restype = ctypes.c_int
     return function
@@ -70,7 +78,7 @@ def check(status: int, name: str) -> None:
 
 def threads() -> int:
     """Return the threads the kernels run on, the caller's included."""
-    return int(_LIB.phaseutils_cpu_threads())
+    return int(library().phaseutils_cpu_threads())
 
 
 def set_threads(count: int) -> None:
@@ -79,7 +87,7 @@ def set_threads(count: int) -> None:
     Raises:
         ValueError: If ``count`` is under 1.
     """
-    if _LIB.phaseutils_cpu_set_threads(count) != 0:
+    if library().phaseutils_cpu_set_threads(count) != 0:
         raise ValueError(f"libphaseutils_cpu runs on 1 thread at least, not {count}")
     else:
         return

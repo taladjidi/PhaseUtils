@@ -6,6 +6,8 @@ import sys
 import numpy as np
 import pytest
 
+from PhaseUtils import kernels
+from PhaseUtils.kernels import Backend
 from PhaseUtils.SLM import (
     AMP_NORM_EPS,
     DIFFUSION_MAPS,
@@ -15,15 +17,23 @@ from PhaseUtils.SLM import (
     black_hole_phase_profile,
     bragg_density_profile,
     checkerboard,
+    circle,
+    codify_two_values,
     cross,
     disk,
     error_diffusion_dithering,
     grating,
+    hyberbolic_tangent,
+    hyberbolic_tangent_2d,
     hyper_gaussian,
     inv_sinc,
+    jrs,
     lens,
+    mgrid,
     phase_amplitude,
     phase_only,
+    smooth_ring,
+    snake_instability,
     vortex,
 )
 
@@ -40,6 +50,40 @@ BOLDUC_PITCH = 4096
 # Absolute tolerance of float64 elementwise closed forms (cos, arctan2, exp)
 # on O(1) values: a few ulp, 1e3 eps leaves margin for fastmath reordering
 ELEMENTWISE_TOL = 1e3 * FLOAT64_EPS
+# The devices compute the patterns in float32: absolute error per unit of the
+# argument's magnitude, in float32 eps. An argument rounded a few times (eps/2
+# each) and a transcendental of a few ulp (Metal's fast math); the worst
+# measured is 3.5 (vortex, ll = 2, Metal), 16 leaves margin.
+FLOAT32_ULPS = 16
+# Image of the threads test: rows long enough that several run at once
+DITHER_ROWS, DITHER_COLS = 300, 500
+
+
+def library(backend: str) -> Backend:
+    """The Backend of a library name of the backend fixture."""
+    return kernels.PACKAGES[backend]
+
+
+def on(backend: str, a, dtype=None):
+    """a on the fixture's library, cast to dtype on the devices (as given on numpy)."""
+    a = np.asarray(a)
+    if backend == "numpy" or dtype is None:
+        return kernels.kernels_of(library(backend)).from_host(a)
+    else:
+        return kernels.kernels_of(library(backend)).from_host(a.astype(dtype))
+
+
+def host(A) -> np.ndarray:
+    """A numpy copy of any backend's array (numpy itself as is)."""
+    return np.asarray(kernels.kernels_of(kernels.backend_of(A)).to_host(A))
+
+
+def elementwise_tol(A, scale: float = 1.0) -> float:
+    """Tolerance of an elementwise closed form of magnitude scale, by A's dtype."""
+    if host(A).dtype == np.float64:
+        return ELEMENTWISE_TOL
+    else:
+        return FLOAT32_ULPS * FLOAT32_EPS * max(scale, 1.0)
 
 
 def grating_closed_form(m, n, theta, pitch):
@@ -96,57 +140,98 @@ def test_grating_is_read_only_and_shared():
         g[0, 0] = 1
 
 
-def test_inv_sinc_inverts_sinc():
+def test_device_grating_is_numpy_s_shared(backend):
+    g = grating(M, N, 45, 8, backend=library(backend))
+    assert g is grating(M, N, 45, 8, backend=library(backend))
+    assert kernels.backend_of(g) is library(backend)
+    np.testing.assert_array_equal(host(g), grating(M, N, 45, 8))
+
+
+def test_inv_sinc_inverts_sinc(backend):
     y = np.linspace(0, 1, 100_001)
-    x = inv_sinc(y)
+    x = host(inv_sinc(on(backend, y, np.float32)))
+    y = host(on(backend, y, np.float32)).astype(np.float64)
     # linear interpolation in t = sqrt(1 - y): |x''(t)| <= 10 pi and
     # |d/dx sin(x)/x| <= 1/2 give 5 pi h**2 / 8 for node spacing h, for the
-    # table and for the dense samples placing its nodes; plus float64 rounding
+    # table and for the dense samples placing its nodes; plus the rounding of
+    # x (|x| <= pi) at x's width
     h = 1 / (INV_SINC_SAMPLES - 1)
     h_dense = np.sqrt(6) / 6 * np.pi / (INV_SINC_DENSE_SAMPLES - 1)
-    tol = 5 * np.pi * (h**2 + h_dense**2) / 8 + 8 * FLOAT64_EPS
+    tol = 5 * np.pi * (h**2 + h_dense**2) / 8 + elementwise_tol(x, np.pi)
     assert np.all((x >= -np.pi) & (x <= 0))
     assert np.abs(np.sinc(x / np.pi) - y).max() <= tol
-    assert inv_sinc(np.array([0.0, 1.0])).tolist() == [-np.pi, 0.0]
+    ends = host(inv_sinc(on(backend, [0.0, 1.0], np.float32)))
+    assert ends.tolist() == [
+        np.float32(-np.pi) if x.dtype == np.float32 else -np.pi,
+        0.0,
+    ]
 
 
-def test_inv_sinc_keeps_shape_and_nan():
+def test_inv_sinc_keeps_shape_and_nan(backend):
     y = np.array([[np.nan, 0.5], [-1.0, 2.0]])
-    x = inv_sinc(y)
+    x = inv_sinc(on(backend, y, np.float32))
+    assert kernels.backend_of(x) is library(backend)
+    x = host(x)
     assert x.shape == y.shape
     assert np.isnan(x[0, 0])
-    assert x[1].tolist() == [-np.pi, 0.0]
+    assert x[1].tolist() == [x.dtype.type(-np.pi), 0.0]
 
 
-def test_phase_amplitude_keeps_inputs_and_repeats(amp_phase):
-    amp, phase = amp_phase
-    amp0, phase0 = amp.copy(), phase.copy()
-    grat = grating(M, N, 45, 8)
-    grat0 = grat.copy()
+def test_phase_amplitude_keeps_inputs_and_repeats(backend, amp_phase):
+    amp, phase = (on(backend, a, np.float32) for a in amp_phase)
+    amp0, phase0 = host(amp).copy(), host(phase).copy()
+    grat = grating(M, N, 45, 8, backend=library(backend))
+    grat0 = host(grat).copy()
     first = phase_amplitude(amp, phase)
     second = phase_amplitude(amp, phase)
     explicit = phase_amplitude(amp, phase, grat)
-    np.testing.assert_array_equal(amp, amp0)
-    np.testing.assert_array_equal(phase, phase0)
-    np.testing.assert_array_equal(grat, grat0)
-    np.testing.assert_array_equal(first, second)
-    np.testing.assert_array_equal(first, explicit)
-    assert first.dtype == np.uint8
+    np.testing.assert_array_equal(host(amp), amp0)
+    np.testing.assert_array_equal(host(phase), phase0)
+    np.testing.assert_array_equal(host(grat), grat0)
+    np.testing.assert_array_equal(host(first), host(second))
+    np.testing.assert_array_equal(host(first), host(explicit))
+    assert kernels.backend_of(first) is library(backend)
+    assert host(first).dtype == np.uint8
 
 
-def test_phase_amplitude_accepts_integers():
+def test_phase_amplitude_accepts_integers(backend):
     rng = np.random.default_rng(SEED)
     amp = rng.integers(0, 256, (M, N), dtype=np.uint8)
-    phase = rng.integers(-3, 4, (M, N))
+    phase = rng.integers(-3, 4, (M, N)).astype(np.int32)
     np.testing.assert_array_equal(
-        phase_amplitude(amp, phase),
-        phase_amplitude(amp.astype(float), phase.astype(float)),
+        host(phase_amplitude(on(backend, amp), on(backend, phase))),
+        host(
+            phase_amplitude(
+                on(backend, amp, np.float32), on(backend, phase, np.float32)
+            )
+            if backend != "numpy"
+            else phase_amplitude(amp.astype(float), phase.astype(float))
+        ),
     )
+
+
+def test_device_phase_amplitude_matches_numpy(backend, amp_phase):
+    """Device float32 against numpy float64: the same levels at this size
+    (measured: 0 of the 3360 pixels differ on CUDA and Metal)."""
+    amp, phase = amp_phase
+    expected = phase_amplitude(amp, phase)
+    found = phase_amplitude(
+        on(backend, amp, np.float32), on(backend, phase, np.float32)
+    )
+    np.testing.assert_array_equal(host(found), expected)
+
+
+def test_phase_amplitude_rejects_mixed_libraries(backend, amp_phase):
+    if backend == "numpy":
+        pytest.skip("one library")
+    amp, phase = amp_phase
+    with pytest.raises(TypeError):
+        phase_amplitude(on(backend, amp, np.float32), phase)
 
 
 @pytest.mark.parametrize("amp0", [0.1, 0.25, 0.5, 0.75, 1.0])
 @pytest.mark.parametrize("phi0", [0.0, 1.0, -2.5])
-def test_phase_amplitude_first_order_is_target_field(amp0, phi0):
+def test_phase_amplitude_first_order_is_target_field(backend, amp0, phi0):
     """Bolduc et al. (2013) eq. 4: the first order is -A exp(i phi).
 
     Row 0 holds the maximum amplitude 1, row 1 amp0, both with phase phi0.
@@ -155,13 +240,21 @@ def test_phase_amplitude_first_order_is_target_field(amp0, phi0):
     """
     amp = np.array([[1.0] * BOLDUC_PITCH, [amp0] * BOLDUC_PITCH])
     phase = np.full(amp.shape, phi0)
-    pattern = phase_amplitude(amp, phase, theta=90, pitch=BOLDUC_PITCH)
-    field = np.exp(2j * np.pi * pattern / CAL_VALUE)
+    pattern = phase_amplitude(
+        on(backend, amp, np.float32),
+        on(backend, phase, np.float32),
+        theta=90,
+        pitch=BOLDUC_PITCH,
+    )
+    field = np.exp(2j * np.pi * host(pattern) / CAL_VALUE)
     first_order = np.fft.fft(field, axis=1)[:, 1] / BOLDUC_PITCH
     target = -np.exp(1j * phi0) * amp[:, 0] / (1 + AMP_NORM_EPS)
     # Koksma bound of the P-point sum, variation <= 4 pi per part, plus the
-    # largest rounding of the phase, pi / CAL_VALUE
+    # largest rounding of the phase, pi / CAL_VALUE, plus the float32
+    # rounding of the hologram's phase (|.| <= 2 pi) on the devices
     tol = np.sqrt(2) * 4 * np.pi / BOLDUC_PITCH + np.pi / CAL_VALUE
+    if backend != "numpy":
+        tol += FLOAT32_ULPS * FLOAT32_EPS * 2 * np.pi
     assert np.abs(first_order - target).max() <= tol
 
 
@@ -176,26 +269,42 @@ def test_phase_amplitude_rejects_bad_input(amp_phase):
 
 
 @pytest.mark.parametrize("theta, pitch", [(45, 8), (90, 7)])
-def test_phase_only_closed_form(amp_phase, theta, pitch):
-    amp, phase = amp_phase
-    amp0, phase0 = amp.copy(), phase.copy()
+def test_phase_only_closed_form(backend, amp_phase, theta, pitch):
+    amp, phase = (on(backend, a, np.float32) for a in amp_phase)
+    amp0, phase0 = host(amp).copy(), host(phase).copy()
     pattern = phase_only(amp, phase, theta, pitch)
-    np.testing.assert_array_equal(amp, amp0)
-    np.testing.assert_array_equal(phase, phase0)
-    np.testing.assert_array_equal(pattern, phase_only(amp, phase, theta, pitch))
-    target = phase + 2 * np.pi * grating_closed_form(M, N, theta, pitch)
-    # floor quantisation: displayed phase within one level below the target
-    shown = 2 * np.pi * (pattern + 0.5) / CAL_VALUE
+    np.testing.assert_array_equal(host(amp), amp0)
+    np.testing.assert_array_equal(host(phase), phase0)
+    np.testing.assert_array_equal(
+        host(pattern), host(phase_only(amp, phase, theta, pitch))
+    )
+    target = phase0 + 2 * np.pi * grating_closed_form(M, N, theta, pitch)
+    # floor quantisation: displayed phase within one level below the target;
+    # the devices round phase + 2 pi grat (|.| <= 4 pi) in float32
+    shown = 2 * np.pi * (host(pattern) + 0.5) / CAL_VALUE
     tol = np.pi / CAL_VALUE + grating_tol(M, N, pitch)
+    if backend != "numpy":
+        tol += FLOAT32_ULPS * FLOAT32_EPS * 4 * np.pi
     assert circular_distance(shown, target).max() <= tol
 
 
-def test_phase_only_accepts_integers():
+def test_device_phase_only_matches_numpy(backend, amp_phase):
+    """Device float32 against numpy float64: the same levels at this size
+    (measured: 0 of the 3360 pixels differ on CUDA and Metal)."""
+    amp, phase = amp_phase
+    found = phase_only(on(backend, amp, np.float32), on(backend, phase, np.float32))
+    np.testing.assert_array_equal(host(found), phase_only(amp, phase))
+
+
+def test_phase_only_accepts_integers(backend):
     rng = np.random.default_rng(SEED)
-    phase = rng.integers(-3, 4, (M, N))
+    phase = rng.integers(-3, 4, (M, N)).astype(np.int32)
     intensity = np.ones((M, N), dtype=np.uint8)
     np.testing.assert_array_equal(
-        phase_only(intensity, phase), phase_only(intensity, phase.astype(float))
+        host(phase_only(on(backend, intensity), on(backend, phase))),
+        host(phase_only(on(backend, intensity), on(backend, phase, np.float64)))
+        if backend == "numpy"
+        else host(phase_only(on(backend, intensity), on(backend, phase, np.float32))),
     )
 
 
@@ -213,34 +322,44 @@ def band(index, centre, width):
         (9, 9, -5, 20, 2),
     ],
 )
-def test_cross(m, n, i0, j0, width):
+def test_cross(backend, m, n, i0, j0, width):
     ii, jj = np.mgrid[0:m, 0:n]
     ci = m // 2 if i0 is None else i0
     cj = n // 2 if j0 is None else j0
     expected = band(ii, ci, width) | band(jj, cj, width)
-    np.testing.assert_array_equal(cross(m, n, i0, j0, width), expected)
+    out = cross(m, n, i0, j0, width, backend=library(backend))
+    assert host(out).dtype == np.uint8
+    np.testing.assert_array_equal(host(out), expected)
 
 
-def test_checkerboard():
+def test_checkerboard(backend):
     gridsize = 3
     ii, jj = np.mgrid[0:M, 0:N]
     expected = (ii // gridsize + jj // gridsize) % 2 == 1
-    np.testing.assert_array_equal(checkerboard(M, N, gridsize), expected)
+    out = host(checkerboard(M, N, gridsize, backend=library(backend)))
+    np.testing.assert_array_equal(out, expected)
 
 
 @pytest.mark.parametrize("ll", [1, 2, -1])
-def test_black_hole_phase_profile(ll):
+def test_black_hole_phase_profile(backend, ll):
     x_center, y_center, r_velocity, pitch = 3.5, -2.0, 50e-6, 8e-6
     y, x = np.mgrid[0:M, 0:N]
     x = (x - N / 2 - x_center) * pitch
     y = (y - M / 2 - y_center) * pitch
-    expected = ll * np.arctan2(y, x) - 2 * np.pi * np.sqrt(
-        np.hypot(x, y) / r_velocity
-    )
+    radial = 2 * np.pi * np.sqrt(np.hypot(x, y) / r_velocity)
+    expected = ll * np.arctan2(y, x) - radial
     out = black_hole_phase_profile(
-        M, N, x_center, y_center, ll, r_velocity=r_velocity, SLM_pitch=pitch
+        M,
+        N,
+        x_center,
+        y_center,
+        ll,
+        r_velocity=r_velocity,
+        SLM_pitch=pitch,
+        backend=library(backend),
     )
-    assert circular_distance(out, expected).max() <= ELEMENTWISE_TOL
+    scale = abs(ll) * np.pi + radial.max()
+    assert circular_distance(host(out), expected).max() <= elementwise_tol(out, scale)
 
 
 def test_black_hole_phase_profile_requires_r_velocity():
@@ -251,67 +370,235 @@ def test_black_hole_phase_profile_requires_r_velocity():
 
 
 @pytest.mark.parametrize("m, width", [(100, 250), (100, 21), (101, 40)])
-def test_bragg_density_profile(m, width):
+def test_bragg_density_profile(backend, m, width):
     kp, alpha, pitch = 1.3e4, 0.1, 8e-6
     ii, jj = np.mgrid[0:m, 0:N]
-    expected = 1 - alpha * (1 + np.cos(2 * np.pi * kp * jj * pitch)) / 2
+    argument = 2 * np.pi * kp * jj * pitch
+    expected = 1 - alpha * (1 + np.cos(argument)) / 2
     expected[~band(ii, m // 2, width)] = 0
-    out = bragg_density_profile(m, N, kp, alpha, pitch, width)
-    np.testing.assert_allclose(out, expected, rtol=0, atol=ELEMENTWISE_TOL)
+    out = bragg_density_profile(m, N, kp, alpha, pitch, width, backend=library(backend))
+    tol = elementwise_tol(out, alpha * argument.max())
+    np.testing.assert_allclose(host(out), expected, rtol=0, atol=tol)
 
 
-def test_lens():
+def test_lens(backend):
     f, d, wvl = 0.5, 8e-6, 780e-9
     y, x = np.mgrid[0:M, 0:N]
     r2 = ((x - N / 2) * d) ** 2 + ((y - M / 2) * d) ** 2
     expected = np.pi * r2 / (wvl * f)
-    assert circular_distance(lens(M, N, f, d, wvl), expected).max() <= (
-        ELEMENTWISE_TOL
+    out = lens(M, N, f, d, wvl, backend=library(backend))
+    assert circular_distance(host(out), expected).max() <= elementwise_tol(
+        out, expected.max()
     )
 
 
 @pytest.mark.parametrize("ll", [1, 2, -1])
-def test_vortex(ll):
+def test_vortex(backend, ll):
     i0, j0 = 20.3, 33.7
     ii, jj = np.mgrid[0:M, 0:N]
     expected = ll * np.arctan2(jj - j0, ii - i0)
-    out = vortex(M, N, i0, j0, ll)
-    assert circular_distance(out, expected).max() <= ELEMENTWISE_TOL
+    out = vortex(M, N, i0, j0, ll, backend=library(backend))
+    assert circular_distance(host(out), expected).max() <= elementwise_tol(
+        out, abs(ll) * np.pi
+    )
 
 
-def test_vortex_core_is_zero():
-    assert vortex(M, N, 20, 30, -1)[20, 30] == 0
+def test_vortex_core_is_zero(backend):
+    assert host(vortex(M, N, 20, 30, -1, backend=library(backend)))[20, 30] == 0
 
 
 @pytest.mark.parametrize("k", [2, 4, 10])
-def test_hyper_gaussian(k):
+def test_hyper_gaussian(backend, k):
     radius = 12
     y, x = np.mgrid[0:M, 0:N]
     r = np.hypot(x - N / 2, y - M / 2)
-    out = hyper_gaussian(M, N, radius, k)
+    out = hyper_gaussian(M, N, radius, k, backend=library(backend))
+    # exp(-u) with u = (r / R)**k off by k ulp: u exp(-u) k eps <= k eps / e
     np.testing.assert_allclose(
-        out, np.exp(-((r / radius) ** k)), rtol=0, atol=ELEMENTWISE_TOL
+        host(out), np.exp(-((r / radius) ** k)), rtol=0, atol=elementwise_tol(out, k)
     )
-    assert out[M // 2, N // 2] == 1
-    assert out[M // 2, N // 2 + radius] == pytest.approx(np.exp(-1))
+    assert host(out)[M // 2, N // 2] == 1
+    assert host(out)[M // 2, N // 2 + radius] == pytest.approx(np.exp(-1))
 
 
-def test_disk_area():
+def test_disk_area(backend):
     radius = 20
-    area = np.count_nonzero(disk(4 * radius, 4 * radius, radius))
+    out = disk(4 * radius, 4 * radius, radius, backend=library(backend))
+    area = np.count_nonzero(host(out))
     # lattice points vs area: within the annulus of half-width sqrt(2) / 2
     assert abs(area - np.pi * radius**2) <= 2 * np.sqrt(2) * np.pi * radius
 
 
+def test_circle_is_the_annulus(backend):
+    radius, width = 15, 6
+    ii, jj = np.mgrid[0:M, 0:N]
+    r = np.hypot(ii - M // 2, jj - N // 2)
+    expected = np.where(np.abs(r - radius) < width / 2, 255, 0)
+    out = circle(M, N, radius, width, backend=library(backend))
+    np.testing.assert_array_equal(host(out), expected)
+
+
+# Each pattern generator, its arguments, the magnitude of its argument (for
+# the float32 tolerance) and whether it is a phase (compared mod 2 pi)
+GENERATORS = [
+    (circle, (M, N, 15, 6), {}, 1.0, False),
+    (disk, (M, N, 12), {}, 1.0, False),
+    (hyper_gaussian, (M, N, 12, 4), {}, 4.0, False),
+    (cross, (M, N), {}, 1.0, False),
+    (snake_instability, (M, N), {}, np.pi, True),
+    (checkerboard, (M, N, 3), {}, 1.0, False),
+    (vortex, (M, N, 20.3, 33.7, 2), {}, 2 * np.pi, True),
+    (lens, (M, N, 0.5), {}, 1.0, True),
+    (
+        bragg_density_profile,
+        (M, N, 1.3e4, 0.1, 8e-6, 21),
+        {},
+        0.1 * 2 * np.pi * 0.104 * N,
+        False,
+    ),
+    (codify_two_values, (M, N, 0.3, 0.7, 8), {}, 2 * np.pi, True),
+    (hyberbolic_tangent, (M, N, 5.0, 0.8, 30), {}, N / 5.0, False),
+    (hyberbolic_tangent_2d, (M, N, 0.8, 30, (2, 3), 4.0), {}, N / 4.0, False),
+    (jrs, (M, N, 20, 30, 0.5, 4.0), {}, 1.0, False),
+    (smooth_ring, (M, N, 2, 0.3, 15, 6), {}, 2 * np.pi + 0.3 * N, True),
+    (
+        black_hole_phase_profile,
+        (M, N, 3.5, -2, 1),
+        {"r_velocity": 50e-6},
+        4 * np.pi,
+        True,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "function, args, kwargs, scale, phase",
+    GENERATORS,
+    ids=[g[0].__name__ for g in GENERATORS],
+)
+def test_generator_device_matches_numpy(backend, function, args, kwargs, scale, phase):
+    """Every pattern on every backend: the backend's array, numpy's shape and
+    values (exact where integer), within float32 on the devices."""
+    expected = function(*args, **kwargs)
+    found = function(*args, **kwargs, backend=library(backend))
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    found = found if isinstance(found, tuple) else (found,)
+    for want, got in zip(expected, found, strict=True):
+        assert kernels.backend_of(got) is library(backend)
+        got = host(got)
+        assert got.shape == want.shape
+        if want.dtype.kind in "biu":
+            assert got.dtype == want.dtype
+            np.testing.assert_array_equal(got, want)
+        else:
+            tol = elementwise_tol(got, scale)
+            valid = ~np.isnan(want)
+            np.testing.assert_array_equal(np.isnan(got), ~valid)
+            if phase:
+                assert circular_distance(got[valid], want[valid]).max() <= tol
+            else:
+                assert np.abs(got[valid] - want[valid]).max() <= tol
+
+
+def test_mgrid(backend):
+    yy, xx = mgrid(3, 4, backend=library(backend))
+    ii, jj = np.mgrid[0:3, 0:4]
+    np.testing.assert_array_equal(host(yy), ii)
+    np.testing.assert_array_equal(host(xx), jj)
+    assert host(yy).dtype == np.int64
+
+
+def dithering_reference(image, diff_map):
+    """The sequential scan, pushed forwards in image's dtype, in Python."""
+    ni = image.copy()
+    weight = [ni.dtype.type(c0) / ni.dtype.type(c1) for _, _, c0, c1 in diff_map]
+    rows, cols = ni.shape
+    for y in range(rows):
+        for x in range(cols):
+            level = np.round(ni[y, x])
+            error = ni[y, x] - level
+            ni[y, x] = level
+            for (dx, dy, _, _), w in zip(diff_map, weight, strict=True):
+                if 0 <= x + dx < cols and 0 <= y + dy < rows:
+                    ni[y + dy, x + dx] += error * w
+    return ni
+
+
 @pytest.mark.parametrize("name", sorted(DIFFUSION_MAPS))
-def test_error_diffusion_dithering(name):
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_dithering_is_the_sequential_scan(name, dtype):
+    rng = np.random.default_rng(SEED)
+    image = (rng.random((M, N)) * 3).astype(dtype)
+    image0 = image.copy()
+    out = error_diffusion_dithering(image, DIFFUSION_MAPS[name])
+    np.testing.assert_array_equal(image, image0)
+    assert out.dtype == dtype
+    np.testing.assert_array_equal(out, dithering_reference(image, DIFFUSION_MAPS[name]))
+
+
+# A map whose rows take error from two rows up only: rows y and y + 1 run
+# independently, and may finish out of order
+SKIP_ROW_MAP = np.array([[1, 0, 1, 2], [0, 2, 1, 2]])
+
+
+@pytest.mark.parametrize(
+    "diff_map",
+    [DIFFUSION_MAPS[name] for name in sorted(DIFFUSION_MAPS)] + [SKIP_ROW_MAP],
+    ids=sorted(DIFFUSION_MAPS) + ["skip-row"],
+)
+def test_dithering_wraps_the_error_ring(diff_map):
+    """Tall enough to reuse libphaseutils_cpu's ring of error rows (128 rows
+    for a map of depth 2, native/cpu/slm.cpp RING_SPARE_ROWS) twice."""
+    image = np.random.default_rng(SEED).random((DITHER_ROWS, 16)) * 3
+    np.testing.assert_array_equal(
+        error_diffusion_dithering(image, diff_map), dithering_reference(image, diff_map)
+    )
+
+
+@pytest.mark.parametrize("name", sorted(DIFFUSION_MAPS))
+def test_dithering_threads_agree(name):
+    """The rows in parallel give the one-thread result bit for bit."""
+    cpu = kernels.kernels_of(Backend.CPU)
+    image = np.random.default_rng(SEED).random((DITHER_ROWS, DITHER_COLS))
+    threads = cpu.threads()
+    try:
+        cpu.set_threads(1)
+        serial = error_diffusion_dithering(image, DIFFUSION_MAPS[name])
+    finally:
+        cpu.set_threads(threads)
+    np.testing.assert_array_equal(
+        error_diffusion_dithering(image, DIFFUSION_MAPS[name]), serial
+    )
+
+
+@pytest.mark.parametrize("name", sorted(DIFFUSION_MAPS))
+def test_error_diffusion_dithering(backend, name):
     diff_map = DIFFUSION_MAPS[name]
     ii, jj = np.mgrid[0:M, 0:N]
     image = (ii + jj) / (M + N - 2)
-    out = error_diffusion_dithering(image.copy(), diff_map)
+    out = error_diffusion_dithering(on(backend, image, np.float32), diff_map)
+    assert kernels.backend_of(out) is library(backend)
+    out = host(out)
     assert set(np.unique(out)) <= {0.0, 1.0}
     # each pixel's error, at most 1/2, leaks only from the pixels within the
     # map's reach of the bottom, left and right edges
     reach = max(np.abs(diff_map[:, 0]).max(), diff_map[:, 1].max())
     tol = 0.5 * reach * (N + 2 * M) / (M * N)
     assert abs(out.mean() - image.mean()) <= tol
+
+
+def test_device_dithering_matches_numpy(backend):
+    image = np.random.default_rng(SEED).random((M, N)).astype(np.float32)
+    found = error_diffusion_dithering(on(backend, image))
+    assert host(found).dtype == np.float32
+    np.testing.assert_array_equal(host(found), error_diffusion_dithering(image))
+
+
+def test_dithering_rejects_backward_maps():
+    image = np.zeros((M, N))
+    with pytest.raises(ValueError):
+        error_diffusion_dithering(image, np.array([[-1, 0, 1, 2]]))
+    with pytest.raises(ValueError):
+        error_diffusion_dithering(image, np.array([[1, 0, 1, 0]]))
+    with pytest.raises(ValueError):
+        error_diffusion_dithering(image[0])

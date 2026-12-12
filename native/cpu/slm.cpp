@@ -1,0 +1,216 @@
+// error_diffusion_dithering (PhaseUtils/SLM.py) on libphaseutils_cpu: the rows
+// run on the pool, each behind the rows it takes error from
+// (include/phaseutils_cpu.h has the contract).
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <thread>
+#include <vector>
+
+#include "phaseutils_cpu.h"
+#include "pool.h"
+
+namespace {
+
+// Columns a row finishes between two publications of its progress: a row
+// below waits at most this many more columns than it must.
+constexpr std::size_t PUBLISH_EVERY = 16;
+// Polls of a row's progress between two yields of the waiting thread, so that
+// a thread waiting on a descheduled one gives its core back.
+constexpr int POLLS_PER_YIELD = 1024;
+// Bytes no two rows' progress counters share: a cache line of Apple silicon
+// (sysctl hw.cachelinesize), two of an x86-64 (as pool.cpp).
+constexpr std::size_t CACHE_LINE_BYTES = 128;
+// Columns of a diffusion map entry: dx, dy, numerator, denominator.
+constexpr std::size_t MAP_COLUMNS = 4;
+// Rows the error ring holds beyond the map's depth: the rows that may run at
+// once. The ring replaces a rows x cols error image, whose fresh pages cost
+// more than the dithering on Linux (a 1200 x 1920 float64: 15 ms of page
+// faults against 4 ms, Ryzen 3 4100).
+constexpr std::size_t RING_SPARE_ROWS = 64;
+
+struct alignas(CACHE_LINE_BYTES) Progress {
+    std::atomic<std::size_t> done{0};  // columns of the row finished
+};
+
+template <class T>
+struct Term {
+    std::ptrdiff_t dx;
+    std::ptrdiff_t dy;
+    T weight;  // numerator / denominator, rounded to T
+};
+
+template <class T>
+struct Dither {
+    const T *image;
+    T *out;
+    T *error;               // row y's errors in ring row y & ring_mask
+    std::size_t ring_mask;  // ring rows - 1, a power of two minus one
+    std::size_t rows;
+    std::size_t cols;
+    std::vector<Term<T>> terms;      // by source in scan order
+    std::vector<std::ptrdiff_t> lead;  // lead[dy - 1]: row y - dy must have
+                                       // finished x + lead columns before x
+    Progress *progress;
+};
+
+// The terms of a map by source in scan order (rows down, then columns
+// right), which is the order the sequential scan adds them to a pixel; false
+// if an entry diffuses backwards or divides by zero.
+template <class T>
+bool pull_order(const std::int32_t *map, std::size_t entries, std::vector<Term<T>> &terms) {
+    for (std::size_t e = 0; e < entries; ++e) {
+        const std::int32_t *row = map + MAP_COLUMNS * e;
+        if (row[1] < 0 || (row[1] == 0 && row[0] <= 0) || row[3] == 0) {
+            return false;
+        } else {
+            terms.push_back({row[0], row[1], static_cast<T>(row[2]) / static_cast<T>(row[3])});
+        }
+    }
+    std::stable_sort(terms.begin(), terms.end(), [](const Term<T> &a, const Term<T> &b) {
+        return a.dy != b.dy ? a.dy > b.dy : a.dx > b.dx;
+    });
+    return true;
+}
+
+// lead[dy - 1] = max over the entries of that dy of 1 - dx: pixel x reads
+// row y - dy up to column x - dx.
+template <class T>
+std::vector<std::ptrdiff_t> leads(const std::vector<Term<T>> &terms) {
+    std::ptrdiff_t deepest = 0;
+    for (const Term<T> &t : terms) {
+        deepest = std::max(deepest, t.dy);
+    }
+    std::vector<std::ptrdiff_t> lead(static_cast<std::size_t>(deepest), PTRDIFF_MIN);
+    for (const Term<T> &t : terms) {
+        if (t.dy > 0) {
+            std::ptrdiff_t &l = lead[static_cast<std::size_t>(t.dy - 1)];
+            l = std::max(l, 1 - t.dx);
+        }
+    }
+    return lead;
+}
+
+// Columns of row y that may run now, from x on: those whose sources above
+// are finished.
+template <class T>
+std::size_t ready_end(const Dither<T> &d, std::size_t y) {
+    std::size_t end = d.cols;
+    for (std::size_t k = 0; k < d.lead.size() && k < y; ++k) {
+        std::size_t done = d.progress[y - 1 - k].done.load(std::memory_order_acquire);
+        if (done < d.cols && d.lead[k] != PTRDIFF_MIN) {
+            std::ptrdiff_t limit = static_cast<std::ptrdiff_t>(done) - d.lead[k] + 1;
+            end = std::min(end, static_cast<std::size_t>(std::max<std::ptrdiff_t>(limit, 0)));
+        }
+    }
+    return end;
+}
+
+template <class T>
+void dither_pixel(const Dither<T> &d, std::size_t y, std::size_t x) {
+    T value = d.image[y * d.cols + x];
+    for (const Term<T> &t : d.terms) {
+        std::ptrdiff_t sy = static_cast<std::ptrdiff_t>(y) - t.dy;
+        std::ptrdiff_t sx = static_cast<std::ptrdiff_t>(x) - t.dx;
+        if (sy >= 0 && sx >= 0 && sx < static_cast<std::ptrdiff_t>(d.cols)) {
+            std::size_t ring_row = static_cast<std::size_t>(sy) & d.ring_mask;
+            value += d.error[ring_row * d.cols + static_cast<std::size_t>(sx)] * t.weight;
+        }
+    }
+    T level = std::nearbyint(value);
+    d.out[y * d.cols + x] = level;
+    d.error[(y & d.ring_mask) * d.cols + x] = value - level;
+}
+
+// Waits for row y's ring row to be free: row y - ring, its owner before, and
+// the rows that read it finished. Rows wait on earlier rows only, which the
+// pool hands out first: no cycle.
+template <class T>
+void claim_ring_row(const Dither<T> &d, std::size_t y) {
+    std::size_t ring = d.ring_mask + 1;
+    if (y >= ring) {
+        int polls = 0;
+        for (std::size_t k = 0; k <= d.lead.size(); ++k) {
+            while (d.progress[y - ring + k].done.load(std::memory_order_acquire) < d.cols) {
+                if (++polls == POLLS_PER_YIELD) {
+                    polls = 0;
+                    std::this_thread::yield();
+                }
+            }
+        }
+    } else {
+        // The ring row is fresh.
+    }
+}
+
+template <class T>
+void dither_row(void *context, std::size_t y) {
+    const Dither<T> &d = *static_cast<const Dither<T> *>(context);
+    claim_ring_row(d, y);
+    std::size_t x = 0;
+    int polls = 0;
+    while (x < d.cols) {
+        std::size_t end = std::min(ready_end(d, y), x + PUBLISH_EVERY);
+        if (end <= x) {
+            if (++polls == POLLS_PER_YIELD) {
+                polls = 0;
+                std::this_thread::yield();
+            }
+            continue;
+        }
+        for (; x < end; ++x) {
+            dither_pixel(d, y, x);
+        }
+        d.progress[y].done.store(x, std::memory_order_release);
+    }
+}
+
+template <class T>
+int error_diffusion(const T *image, std::size_t rows, std::size_t cols,
+                    const std::int32_t *map, std::size_t entries, T *out) {
+    std::size_t pixels = rows * cols;
+    if (image == nullptr || map == nullptr || out == nullptr || rows == 0 || cols == 0 ||
+        pixels / cols != rows || pixels > PTRDIFF_MAX) {
+        return PHASEUTILS_CPU_BAD_ARGUMENT;
+    }
+    try {
+        std::vector<Term<T>> terms;
+        if (!pull_order(map, entries, terms)) {
+            return PHASEUTILS_CPU_BAD_ARGUMENT;
+        } else {
+            std::vector<std::ptrdiff_t> lead = leads(terms);
+            // rows <= ring when it holds them all: then no row waits for one
+            std::size_t ring = std::bit_ceil(std::min(rows, lead.size() + 1 + RING_SPARE_ROWS));
+            std::vector<T> error(ring * cols);
+            std::vector<Progress> progress(rows);
+            Dither<T> d{image, out, error.data(), ring - 1, rows, cols, terms, lead,
+                        progress.data()};
+            int status = phaseutils::pool::parallel_for(rows, dither_row<T>, &d);
+            return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
+        }
+    } catch (const std::bad_alloc &) {
+        return PHASEUTILS_CPU_NO_MEMORY;
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+int phaseutils_cpu_error_diffusion_f32(const float *image, size_t rows, size_t cols,
+                                       const int32_t *diffusion_map, size_t entries,
+                                       float *out) {
+    return error_diffusion(image, rows, cols, diffusion_map, entries, out);
+}
+
+int phaseutils_cpu_error_diffusion_f64(const double *image, size_t rows, size_t cols,
+                                       const int32_t *diffusion_map, size_t entries,
+                                       double *out) {
+    return error_diffusion(image, rows, cols, diffusion_map, entries, out);
+}
+
+}  // extern "C"

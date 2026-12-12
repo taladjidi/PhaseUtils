@@ -1,11 +1,14 @@
 // The vortices of include/phaseutils_cpu.h (NLSE 2c34fb64
 // native/cpu/vortices.cpp): each plaquette's winding and box mask, on the
-// library's pool. A task keeps its windings on its stack and takes slots for
+// library's pool; PhaseUtils/kernels/shared_source/vortices.h is the same rule
+// on a device, bit for bit at complex64. A task keeps its windings on its stack and takes slots for
 // them in the list with one atomic add per HELD of them: no scratch.
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "phaseutils_cpu.h"
 #include "pool.h"
@@ -25,11 +28,20 @@ constexpr std::size_t CORNER_FLOATS = 2 * CORNERS;
 // complex128, the corners' 16 included.
 constexpr std::size_t HELD = 256;
 
+// Vortices a placement task takes: a few microseconds of work each.
+constexpr std::size_t PLACE_SPAN = 512;
+
+// Where a plaquette whose interpolant has no usable zero puts its vortex: its
+// centre (PhaseUtils/kernels/vortices.py CENTRE).
+constexpr double CENTRE = 0.5;
+
 template <class R>
 struct Vortices {
     const R *field;  // interleaved (re, im)
-    const double *threshold;
-    std::size_t rows, cols, half_rows, half_cols, plaquettes, capacity;
+    const double *least;
+    std::size_t rows, cols, half_rows, half_cols;
+    bool periodic;
+    std::size_t plaquettes, capacity;
     std::int32_t *found;
     R *corners;  // 4 interleaved corners a row of found
     std::atomic<std::size_t> count;
@@ -48,22 +60,46 @@ int crossing(const R *a, const R *b) {
     }
 }
 
-// Whether |A|^2 summed in R over the box about plaquette (r, c) of plane P
-// reaches least, row by row, stopping once it does.
+// One axis of the box about a plaquette's first corner at index at: its
+// first index and its length, half on each side of at + 1, wrapped from the
+// far end if periodic, else clipped to [0, points).
+struct Span {
+    std::size_t first, length;
+};
+
+Span box_span(std::size_t at, std::size_t half, std::size_t points, bool periodic) {
+    if (periodic) {
+        return {(at + 1 + points - half) % points, 2 * half};
+    } else {
+        std::size_t first = at + 1 > half ? at + 1 - half : 0;
+        return {first, std::min(at + 1 + half, points) - first};
+    }
+}
+
+// Whether |A|^2 averaged over the box about plaquette (r, c) of plane P
+// reaches least: summed in R row by row, stopping once the sum reaches least
+// x the box's points, rounded to R. least <= 0 keeps every winding unread;
+// NaN none.
 template <class R>
-bool bright(const Vortices<R> &v, const R *P, std::size_t r, std::size_t c, R least) {
+bool bright(const Vortices<R> &v, const R *P, std::size_t r, std::size_t c,
+            double least) {
+    if (least <= 0) {
+        return true;
+    }
+    Span rows = box_span(r, v.half_rows, v.rows, v.periodic);
+    Span cols = box_span(c, v.half_cols, v.cols, v.periodic);
+    R target = static_cast<R>(least * static_cast<double>(rows.length * cols.length));
     R sum = 0;
-    std::size_t row = (r + 1 + v.rows - v.half_rows) % v.rows;
-    std::size_t first = (c + 1 + v.cols - v.half_cols) % v.cols;
-    for (std::size_t i = 0; i < 2 * v.half_rows && !(sum >= least); ++i) {
-        for (std::size_t j = 0, col = first; j < 2 * v.half_cols; ++j) {
+    std::size_t row = rows.first;
+    for (std::size_t i = 0; i < rows.length && !(sum >= target); ++i) {
+        for (std::size_t j = 0, col = cols.first; j < cols.length; ++j) {
             const R *e = P + 2 * (row * v.cols + col);
             sum += e[0] * e[0] + e[1] * e[1];
             col = col + 1 == v.cols ? 0 : col + 1;
         }
         row = row + 1 == v.rows ? 0 : row + 1;
     }
-    return sum >= least;
+    return sum >= target;
 }
 
 // Write n held rows at the slots they take; those past capacity only count.
@@ -90,14 +126,16 @@ void vortices_task(void *context, std::size_t index) {
     for (std::size_t id = start; id < stop; ++id) {
         std::size_t plane = id / plane_size, plaquette = id % plane_size;
         std::size_t r = plaquette / v.cols, c = plaquette % v.cols;
+        if (!v.periodic && (r + 1 == v.rows || c + 1 == v.cols)) {
+            continue;
+        }
         std::size_t below = r + 1 == v.rows ? 0 : r + 1;
         std::size_t right = c + 1 == v.cols ? 0 : c + 1;
         const R *P = v.field + 2 * plane * plane_size;
         const R *a = P + 2 * (r * v.cols + c), *b = P + 2 * (r * v.cols + right);
         const R *d = P + 2 * (below * v.cols + right), *e = P + 2 * (below * v.cols + c);
         int winding = crossing(a, b) + crossing(b, d) + crossing(d, e) + crossing(e, a);
-        R least = static_cast<R>(v.threshold[plane]);
-        if (winding != 0 && (least <= 0 || bright(v, P, r, c, least))) {
+        if (winding != 0 && bright(v, P, r, c, v.least[plane])) {
             held[n][PHASEUTILS_CPU_VORTEX_PLANE] = static_cast<std::int32_t>(plane);
             held[n][PHASEUTILS_CPU_VORTEX_PLAQUETTE] = static_cast<std::int32_t>(plaquette);
             held[n][PHASEUTILS_CPU_VORTEX_CHARGE] = winding;
@@ -117,12 +155,12 @@ void vortices_task(void *context, std::size_t index) {
 }
 
 template <class R>
-int plaquette_vortices(const R *field, const double *threshold, std::size_t planes,
+int plaquette_vortices(const R *field, const double *least, std::size_t planes,
                        std::size_t rows, std::size_t cols, std::size_t half_rows,
-                       std::size_t half_cols, std::int32_t *found, R *corners,
-                       std::size_t capacity, std::size_t *count) {
+                       std::size_t half_cols, int periodic, std::int32_t *found,
+                       R *corners, std::size_t capacity, std::size_t *count) {
     std::size_t plaquettes = planes * rows * cols;
-    if (field == nullptr || threshold == nullptr || found == nullptr ||
+    if (field == nullptr || least == nullptr || found == nullptr ||
         corners == nullptr || count == nullptr) {
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else if (rows < 2 || cols < 2 || half_rows < 1 || 2 * half_rows > rows ||
@@ -130,11 +168,104 @@ int plaquette_vortices(const R *field, const double *threshold, std::size_t plan
                plaquettes / rows / cols != planes || plaquettes > INT32_MAX) {
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
-        Vortices<R> v{field,     threshold,  rows,     cols,  half_rows,
-                      half_cols, plaquettes, capacity, found, corners, {0}};
+        Vortices<R> v{field,      least,    rows,  cols,    half_rows, half_cols,
+                      periodic != 0, plaquettes, capacity, found, corners, {0}};
         std::size_t tasks = plaquettes / SPAN + (plaquettes % SPAN != 0);
         int status = phaseutils::pool::parallel_for(tasks, vortices_task<R>, &v);
         *count = v.count.load();
+        return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
+    }
+}
+
+// A root of the interpolant's quadratic and how far off the unit square it
+// is, squared; the best so far.
+struct Zero {
+    double u, v, off;
+};
+
+// The plaquette's corners in double: z0 ... z3 (re, im), and B = z1 - z0,
+// C = z3 - z0, D = z2 - z1 - z3 + z0 of z0 + B u + C v + D u v.
+struct Bilinear {
+    double z0r, z0i, Br, Bi, Cr, Ci, Dr, Di;
+};
+
+// Keep root u in best if u and its v are finite and nearer the square.
+void keep_root(const Bilinear &f, double u, Zero &best) {
+    double Pr = f.z0r + f.Br * u, Pi = f.z0i + f.Bi * u;
+    double Qr = f.Cr + f.Dr * u, Qi = f.Ci + f.Di * u;
+    double v = -(Pr * Qr + Pi * Qi) / (Qr * Qr + Qi * Qi);
+    double cu = std::fmin(std::fmax(u, 0.0), 1.0), cv = std::fmin(std::fmax(v, 0.0), 1.0);
+    double off = (u - cu) * (u - cu) + (v - cv) * (v - cv);
+    if (std::isfinite(u) && std::isfinite(v) && off < best.off) {
+        best = {cu, cv, off};
+    }
+}
+
+// The zero (u, v) of a plaquette's bilinear interpolant, as vortex_place of
+// PhaseUtils/kernels/shared_source/vortices.h: P = z0 + B u and Q = C + D u
+// are parallel where a u^2 + b u + k = 0; of its roots q / a and k / q (the
+// stable pair), the one nearest the plaquette, clipped to it, with v =
+// -Re(P Q*) / |Q|^2; with neither finite, the centre.
+template <class R>
+Zero bilinear_zero(const R *z) {
+    Bilinear f{z[0], z[1], double(z[2]) - z[0], double(z[3]) - z[1],
+               double(z[6]) - z[0], double(z[7]) - z[1],
+               ((double(z[4]) - z[2]) - z[6]) + z[0], ((double(z[5]) - z[3]) - z[7]) + z[1]};
+    double a = f.Bi * f.Dr - f.Br * f.Di;
+    double b = (f.z0i * f.Dr - f.z0r * f.Di) + (f.Bi * f.Cr - f.Br * f.Ci);
+    double k = f.z0i * f.Cr - f.z0r * f.Ci;
+    double q = -(b + std::copysign(std::sqrt(b * b - 4 * a * k), b)) / 2;
+    Zero best{CENTRE, CENTRE, std::numeric_limits<double>::infinity()};
+    keep_root(f, q / a, best);
+    keep_root(f, k / q, best);
+    return best;
+}
+
+template <class R>
+struct Placement {
+    const std::int32_t *order, *found;
+    const R *corners;  // 4 interleaved corners a row of found
+    std::size_t n, rows, cols;
+    const double *grid;  // origin x, y, spacing dx, dy
+    double *positions;
+    std::int32_t *charges;
+    std::int64_t *planes;
+};
+
+template <class R>
+void place_task(void *context, std::size_t index) {
+    const Placement<R> &p = *static_cast<const Placement<R> *>(context);
+    std::size_t stop = std::min((index + 1) * PLACE_SPAN, p.n);
+    for (std::size_t i = index * PLACE_SPAN; i < stop; ++i) {
+        const std::int32_t *row = p.found + PHASEUTILS_CPU_VORTEX_COLUMNS * p.order[i];
+        std::size_t plaquette = static_cast<std::size_t>(row[PHASEUTILS_CPU_VORTEX_PLAQUETTE]);
+        Zero zero = bilinear_zero(p.corners + CORNER_FLOATS * p.order[i]);
+        double x = double(plaquette % p.cols) + zero.u;
+        double y = double(plaquette / p.cols) + zero.v;
+        x = x >= double(p.cols) ? x - double(p.cols) : x;
+        y = y >= double(p.rows) ? y - double(p.rows) : y;
+        p.positions[2 * i] = p.grid[0] + x * p.grid[2];
+        p.positions[2 * i + 1] = p.grid[1] + y * p.grid[3];
+        p.charges[i] = row[PHASEUTILS_CPU_VORTEX_CHARGE];
+        p.planes[i] = row[PHASEUTILS_CPU_VORTEX_PLANE];
+    }
+}
+
+template <class R>
+int vortex_place(const std::int32_t *order, const std::int32_t *found, const R *corners,
+                 std::size_t n, std::size_t rows, std::size_t cols, const double *grid,
+                 double *positions, std::int32_t *charges, std::int64_t *planes) {
+    if (n == 0) {
+        return PHASEUTILS_CPU_OK;
+    } else if (order == nullptr || found == nullptr || corners == nullptr ||
+               grid == nullptr || positions == nullptr || charges == nullptr ||
+               planes == nullptr || rows < 2 || cols < 2) {
+        return PHASEUTILS_CPU_BAD_ARGUMENT;
+    } else {
+        Placement<R> p{order, found, corners, n,       rows,
+                       cols,  grid,  positions, charges, planes};
+        std::size_t tasks = n / PLACE_SPAN + (n % PLACE_SPAN != 0);
+        int status = phaseutils::pool::parallel_for(tasks, place_task<R>, &p);
         return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
     }
 }
@@ -143,21 +274,37 @@ int plaquette_vortices(const R *field, const double *threshold, std::size_t plan
 
 extern "C" {
 
-int phaseutils_cpu_plaquette_vortices_c64(const float *field, const double *threshold,
-                                    size_t planes, size_t rows, size_t cols,
-                                    size_t half_rows, size_t half_cols,
-                                    int32_t *found, float *corners, size_t capacity,
-                                    size_t *count) {
-    return plaquette_vortices(field, threshold, planes, rows, cols, half_rows,
-                              half_cols, found, corners, capacity, count);
+int phaseutils_cpu_vortex_place_c64(const int32_t *order, const int32_t *found,
+                                    const float *corners, size_t n, size_t rows,
+                                    size_t cols, const double *grid, double *positions,
+                                    int32_t *charges, int64_t *planes) {
+    return vortex_place(order, found, corners, n, rows, cols, grid, positions, charges,
+                        planes);
 }
-int phaseutils_cpu_plaquette_vortices_c128(const double *field, const double *threshold,
-                                     size_t planes, size_t rows, size_t cols,
-                                     size_t half_rows, size_t half_cols,
-                                     int32_t *found, double *corners,
-                                     size_t capacity, size_t *count) {
-    return plaquette_vortices(field, threshold, planes, rows, cols, half_rows,
-                              half_cols, found, corners, capacity, count);
+int phaseutils_cpu_vortex_place_c128(const int32_t *order, const int32_t *found,
+                                     const double *corners, size_t n, size_t rows,
+                                     size_t cols, const double *grid, double *positions,
+                                     int32_t *charges, int64_t *planes) {
+    return vortex_place(order, found, corners, n, rows, cols, grid, positions, charges,
+                        planes);
+}
+
+int phaseutils_cpu_plaquette_vortices_c64(const float *field, const double *least,
+                                          size_t planes, size_t rows, size_t cols,
+                                          size_t half_rows, size_t half_cols,
+                                          int periodic, int32_t *found, float *corners,
+                                          size_t capacity, size_t *count) {
+    return plaquette_vortices(field, least, planes, rows, cols, half_rows, half_cols,
+                              periodic, found, corners, capacity, count);
+}
+int phaseutils_cpu_plaquette_vortices_c128(const double *field, const double *least,
+                                           size_t planes, size_t rows, size_t cols,
+                                           size_t half_rows, size_t half_cols,
+                                           int periodic, int32_t *found,
+                                           double *corners, size_t capacity,
+                                           size_t *count) {
+    return plaquette_vortices(field, least, planes, rows, cols, half_rows, half_cols,
+                              periodic, found, corners, capacity, count);
 }
 
 }  // extern "C"

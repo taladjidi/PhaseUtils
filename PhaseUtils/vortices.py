@@ -1,13 +1,13 @@
 """Vortices of a field's planes: found where the field winds, then classified.
 
-``detect_vortices`` runs the ``plaquette_vortices`` kernel (kernels/vortices.py)
-of libphaseutils_cpu: the phase's winding round each plaquette of each plane,
-kept where the field is bright about it, and brings back only the list, with
-each plaquette's four corners, from which each vortex is placed at the zero of
-the bilinear interpolant. ``classify_vortices`` sorts one plane's vortices into
-dipoles and same-sign clusters (Reeves et al., arXiv:1209.5824); the cluster
-functions measure them. From NLSE 2c34fb64 NLSE/vortices.py, its grid taken as
-a spacing and an origin rather than from a solver.
+``detect_vortices`` runs kernels/vortices.py where the field is
+(libphaseutils_cpu for numpy, the GPU for cupy and MLX): the phase's winding
+round each plaquette of each plane, kept where the field is bright about it,
+each vortex then placed at the zero of its plaquette's bilinear interpolant.
+``classify_vortices`` sorts one plane's vortices into dipoles and same-sign
+clusters (Reeves et al., arXiv:1209.5824); the cluster functions measure them.
+From NLSE 2c34fb64 NLSE/vortices.py, its grid taken as a spacing and an origin
+rather than from a solver.
 """
 
 from types import ModuleType
@@ -21,9 +21,6 @@ from .kernels import Backend, classify, vortices
 
 # The grid axes of a plane: the field's last two, (rows, columns) = (y, x).
 PLANE_AXES = 2
-# Where a plaquette whose interpolant has no usable zero puts its vortex: its
-# centre, in cells from its first corner.
-CENTRE = 0.5
 # The mask box's least half-side, in cells: a box of 2 x 2 points.
 LEAST_HALF_BOX = 1
 # The size bins of cluster_histogram are centred on the integers: half a
@@ -34,10 +31,13 @@ HALF_BIN = 0.5
 class Vortices(NamedTuple):
     """Vortices of a stack of planes, sorted by plane, then row, then column.
 
+    All three are arrays of the field's backend (numpy, cupy or MLX).
+
     Attributes:
-        positions (np.ndarray): ``(n, 2)`` float64, (x, y) in the units of
-            ``spacing``: the zero of the field's bilinear interpolant on its
-            plaquette; x runs along the columns, y along the rows.
+        positions (np.ndarray): ``(n, 2)`` float64 (float32 on MLX), (x, y) in
+            the units of ``spacing``: the zero of the field's bilinear
+            interpolant on its plaquette; x runs along the columns, y along
+            the rows.
         charges (np.ndarray): ``(n,)`` int32 windings: +1 for ``(x - x0) + i (y -
             y0)``, whose phase turns counter-clockwise in (x, y).
         planes (np.ndarray): ``(n,)`` int64, each one's plane as a flat index of
@@ -93,85 +93,6 @@ def _box_half_widths(
     return rows, cols
 
 
-def _box_thresholds(stack: np.ndarray, floor: float, half_rows: int, half_cols: int):
-    """Return each plane's least box sum: floor x its mean |A|^2 x the box's points.
-
-    Args:
-        stack (np.ndarray): The field, ``(planes, rows, cols)``.
-        floor (float): The box's least mean intensity, over the plane's mean.
-        half_rows (int): Half the box's rows.
-        half_cols (int): Half the box's columns.
-
-    Returns:
-        np.ndarray: ``(planes,)`` float64; NaN for a plane holding a NaN, which
-            masks all its windings.
-    """
-    # BLAS's dot, a sixth of np.mean(np.abs(stack) ** 2)'s time at 3840 x 2160
-    # complex64 (2.1 against 12.0 ms, M3 Max, 2026-12-12). It sums at the
-    # field's width: 1.3e-3 relative off the float64 mean there, which moves
-    # the mask's edge by as little.
-    power = np.array([np.vdot(plane, plane).real for plane in stack])
-    mean = power / (stack.shape[-2] * stack.shape[-1])
-    return floor * mean * (2 * half_rows) * (2 * half_cols)
-
-
-def _bilinear_zeros(corners: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return where each plaquette's bilinear interpolant is 0, in cells.
-
-    With the corners z0 at (0, 0), z1 at (1, 0), z2 at (1, 1) and z3 at (0, 1)
-    in (u, v) = (column, row), the interpolant is ``z0 + B u + C v + D u v``.
-    It is 0 where ``P = z0 + B u`` and ``Q = C + D u`` are parallel, a
-    quadratic in u, and then at ``v = -Re(P Q*) / |Q|^2``. Of the two roots, the
-    one nearest the plaquette, clipped to it; with neither, its centre.
-
-    Args:
-        corners (np.ndarray): ``(n, 4)`` complex, each plaquette's z0 ... z3.
-
-    Returns:
-        tuple: u and v, ``(n,)`` float64 each, in [0, 1].
-    """
-    z0, z1, z2, z3 = np.asarray(corners, dtype=np.complex128).T
-    B, C, D = z1 - z0, z3 - z0, z2 - z1 - z3 + z0
-    a = (B * D.conj()).imag
-    b = (z0 * D.conj()).imag + (B * C.conj()).imag
-    c = (z0 * C.conj()).imag
-    best_u, best_v = np.full(len(a), CENTRE), np.full(len(a), CENTRE)
-    best = np.full(len(a), np.inf)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        # The stable pair of roots: q / a and c / q; a = 0 leaves -c / b.
-        q = -(b + np.copysign(np.sqrt(b * b - 4 * a * c), b)) / 2
-        for u in (q / a, c / q):
-            P, Q = z0 + B * u, C + D * u
-            v = -(P * Q.conj()).real / (Q * Q.conj()).real
-            outside = np.hypot(u - np.clip(u, 0, 1), v - np.clip(v, 0, 1))
-            better = np.isfinite(u) & np.isfinite(v) & (outside < best)
-            best = np.where(better, outside, best)
-            best_u = np.where(better, np.clip(u, 0, 1), best_u)
-            best_v = np.where(better, np.clip(v, 0, 1), best_v)
-    return best_u, best_v
-
-
-def _vortex_list(A, threshold, half_rows: int, half_cols: int, capacity: int):
-    """Return the kernel's list and corners, launched again if it overflowed.
-
-    Args:
-        A (np.ndarray): The field, ``(planes, rows, cols)``.
-        threshold (np.ndarray): Each plane's least box sum.
-        half_rows (int): Half the mask box's rows.
-        half_cols (int): Half the mask box's columns.
-        capacity (int): Rows of the first launch's list.
-
-    Returns:
-        tuple: The ``(n, COLUMNS)`` int32 list and the ``(n, CORNERS)`` corners.
-    """
-    count, found, corners = vortices.plaquette_vortices(
-        A, threshold, half_rows, half_cols, capacity
-    )
-    if count <= capacity:
-        return found, corners
-    return vortices.plaquette_vortices(A, threshold, half_rows, half_cols, count)[1:]
-
-
 def detect_vortices(
     field: ArrayLike,
     smoothing: float = 1.0,
@@ -192,10 +113,16 @@ def detect_vortices(
     of the beam. A phase map alone is ``np.exp(1j * phase)``, whose box means
     are all its plane's. On a periodic plane the charges sum to 0: a single
     vortex in an image comes with windings across its edges, which only
-    ``periodic=True`` keeps. The mask box wraps at the edges in either case.
+    ``periodic=True`` keeps. The mask box wraps at the edges of a periodic
+    plane; on any other, it is clipped to the plane and averages its points
+    there. It runs where the field is: numpy (or anything numpy takes) on
+    libphaseutils_cpu, cupy and MLX on their GPU, in complex64 (complex128 is
+    cast), with one host sync; the result is of the field's backend, ready
+    for classify_vortices.
 
     Args:
-        field (ArrayLike): ``(*planes, rows, cols)`` complex64 or complex128.
+        field (ArrayLike): ``(*planes, rows, cols)`` complex64 or complex128,
+            numpy, cupy or MLX.
         smoothing (float): Half the mask box's side, in the units of
             ``spacing``, rounded to cells and clipped to 1 to half the plane;
             a few healing lengths.
@@ -203,8 +130,9 @@ def detect_vortices(
             0 keeps every winding.
         spacing (tuple): (dx, dy), the step between columns and between rows.
         origin (tuple): (x, y) of the point (row 0, column 0).
-        periodic (bool): Whether the plaquettes across the last row and column,
-            whose corners wrap to the first, are kept.
+        periodic (bool): Whether the plane wraps: the plaquettes across the
+            last row and column, whose corners wrap to the first, are kept,
+            and the mask box wraps. Taken as a bool.
         capacity (int): Rows of the list of a first launch; more vortices run
             it once again with room for all.
 
@@ -216,29 +144,26 @@ def detect_vortices(
         TypeError: If the field is not complex64 or complex128.
         ValueError: If the field has no plane of 2 x 2 points at least.
     """
-    A = np.asarray(field)
-    if A.ndim < PLANE_AXES:
+    if kernels.find_backend(field) in (None, Backend.CPU):
+        A = np.asarray(field)
+    else:
+        A = field
+    if len(A.shape) < PLANE_AXES:
         raise ValueError(
             f"detect_vortices takes planes, not a field of shape {A.shape}"
         )
-    rows, cols = A.shape[-PLANE_AXES:]
-    stack = A.reshape(-1, rows, cols)
-    half_rows, half_cols = _box_half_widths((rows, cols), smoothing, spacing)
-    threshold = _box_thresholds(stack, floor, half_rows, half_cols)
-    found, corners = _vortex_list(stack, threshold, half_rows, half_cols, capacity)
-    order = np.lexsort((found[:, vortices.PLAQUETTE], found[:, vortices.PLANE]))
-    found, corners = found[order], corners[order]
-    r, c = np.divmod(found[:, vortices.PLAQUETTE].astype(np.int64), cols)
-    inside = periodic | ((r + 1 < rows) & (c + 1 < cols))
-    found, corners, r, c = found[inside], corners[inside], r[inside], c[inside]
-    u, v = _bilinear_zeros(corners)
-    # The last plaquettes' far halves wrap to the first.
-    x = origin[0] + np.mod(c + u, cols) * spacing[0]
-    y = origin[1] + np.mod(r + v, rows) * spacing[1]
+    half_rows, half_cols = _box_half_widths(A.shape[-PLANE_AXES:], smoothing, spacing)
     return Vortices(
-        np.stack((x, y), axis=-1),
-        found[:, vortices.CHARGE].copy(),
-        found[:, vortices.PLANE].astype(np.int64),
+        *vortices.detect(
+            A,
+            floor,
+            half_rows,
+            half_cols,
+            bool(periodic),
+            capacity,
+            spacing,
+            origin,
+        )
     )
 
 

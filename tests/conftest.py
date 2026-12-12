@@ -1,5 +1,6 @@
 """Shared fixtures."""
 
+import numpy as np
 import pytest
 
 BACKENDS = ["numpy", "mlx", "cupy"]
@@ -22,3 +23,21 @@ def backend(request):
             if not cupy_has_device():
                 pytest.skip("no CUDA device")
     return request.param
+
+
+# The backend fixture's names, as kernels.Backend.
+BACKEND_OF = {"numpy": "cpu", "mlx": "metal", "cupy": "cuda"}
+
+
+def on_backend(name: str, a):
+    """Return the numpy array a on the backend fixture's library `name`."""
+    from PhaseUtils.kernels import Backend, kernels_of
+
+    return kernels_of(Backend(BACKEND_OF[name])).from_host(np.ascontiguousarray(a))
+
+
+def host(A):
+    """Return a numpy, cupy or MLX array as numpy."""
+    from PhaseUtils.kernels import find_backend, kernels_of
+
+    return kernels_of(find_backend(A)).to_host(A)

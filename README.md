@@ -19,7 +19,7 @@ uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/Quantum-Optics-LK
 
 - `numpy`
 - `scipy`
-- `numba` (the remaining JIT kernels of `contrast.py`, `SLM.py` and `ck`)
+- `numba` (the remaining JIT kernels of `SLM.py`)
 - optional: `matplotlib` (`plot`), `scikit-image` (`contrast`), `opencv-python` and `screeninfo` (`slm`)
 
 ### GPU computing
@@ -33,6 +33,27 @@ It is fast enough for phase recovery in real time.
 
 The detailed tutorial of the process is explained in the [`demo_contrast`](examples/demo_contrast.ipynb) Jupyter notebook.
 
+Every per-frame function (`im_osc_fast`, `im_osc_fast_t`, `phase_fast`, `contr_fast`, `angle_fast`, `carrier_offset`, ...) takes a numpy, cupy or MLX array and returns arrays of the same library, computed in float32 / complex64: on the CPU through `libphaseutils_cpu` and `scipy.fft`, on CUDA and Metal through the shared kernels of `PhaseUtils/kernels/shared_source/contrast.h` and the library's FFT. `im_osc`, `contr`, `phase`, `centre` and `waist` run on the host and give their arrays back on the input's backend.
+
+### Live phase retrieval: `live.py`
+
+`Live` reads a camera's ring buffer of uint16 frames (`Ring`: base address, slot count, slot and row strides), registered once, and returns per slot the field on the decimated grid of `im_osc_fast_t`, its phase, and on demand the carrier offset (kx, ky), the velocity, the vortices and their clusters. The carrier's center and radius are fixed once; an optional reference amplitude (`contrast.reference_amplitude` of the reference arm's intensity) divides each frame. On the CPU a slot is a strided numpy view, on Metal an MLX array aliasing it through DLPack, on CUDA a page-locked upload overlapped with the previous frame's compute:
+
+```python
+from PhaseUtils.kernels import Backend
+from PhaseUtils.live import Live, Ring, Stage
+
+live = Live(Ring.of(buffer), Backend.CUDA, center=(540, 960), radius=480, pitch=3.45e-6)
+loaded = live.load(0)
+for slot in range(1, slots):
+    following = live.load(slot)  # uploads while this frame is computed
+    frame = live.process(loaded, Stage.PHASE)
+    loaded = following
+live.close()
+```
+
+`uv run python bench/live.py` times every stage at 2160 x 3840 on each backend (a synthetic speckle interferogram with about 22k vortices, `bench/frames.py`) against a 60 Hz camera's 16.7 ms.
+
 ## `monitor_phase.py`
 
 A set of live viewers for lab use:
@@ -45,6 +66,8 @@ The last function is especially useful since transforming the field instead of i
 
 A small utility to display a borderless window to control SLM and DMD's in display mode. 
 The `phase_amplitude` function allows to display a modulated grating allowing to control phase and intensity of a beam according to the technique presented in [this paper](https://opg.optica.org/abstract.cfm?URI=ao-42-11-2003).
+
+Its array functions (`phase_amplitude`, `phase_only`, `inv_sinc`, `grating`, `error_diffusion_dithering` and the pattern generators) run where the arrays are and return arrays of the same kind: numpy, cupy or MLX. The generators, which take sizes rather than arrays, take a keyword `backend=Backend.CUDA` or `Backend.METAL` (`from PhaseUtils.kernels import Backend`). `phase_amplitude` and `phase_only` are float32 CUDA and Metal kernels on the devices (under 1 ms at 1920x1200). `error_diffusion_dithering` runs its rows in parallel in C++ (`native/cpu`), bit for bit the sequential scan; device images are dithered there and copied back. It returns a new array and leaves its input unchanged. `bench/slm.py` times them.
 
 ## `velocity.py`
 
@@ -63,13 +86,14 @@ A sample phase front is in `examples/v500_1_phase.txt`.
 
 ![v_inc](assets/v_inc.png)
 In the context of fluids of light, one can define the speed of the fluid as the gradient of its phase : if $E = E_0 e^{i\phi}$ then the speed of the fluid in the transverse plane is simply $v =k_0 \nabla_\perp \phi$ (with $k_0$ the wavenumber and $\nabla_\perp = \partial_x+\partial_y$).\
-The function `velocity` computes exactly this starting from a phase distribution $\phi$. Note that it also unwraps the phase to avoid potentially problematic phase jumps.\
+The function `velocity` computes this from a phase $\phi$ or from the field itself, as numpy, cupy or MLX arrays (the result is on the input's library, in float32): each step between neighbouring pixels is the phase difference wrapped into $[-\pi, \pi]$, so a plane wave $e^{i(k_x x + k_y y)}$ gives exactly $v = +(k_x, k_y)$, with $x$ along the columns and $y$ along the rows.\
 From this, the function `helmholtz_decomp` retrieves the compressible and incompressible flows using the Helmholtz decomposition.
 
 ### Vortex detection
 ![vortex](assets/vortex_detection.png)
 `detect_vortices(field)` takes a complex field (a phase map is `np.exp(1j * phase)`) and counts the winding of its phase round each plaquette of 4 neighbouring pixels: if a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://www.google.com/url?sa=t&rct=j&q=&esrc=s&source=web&cd=&cad=rja&uact=8&ved=2ahUKEwjB9qyC27D6AhWKZMAKHQNuD8gQFnoECBUQAQ&url=https%3A%2F%2Fopg.optica.org%2Fabstract.cfm%3Furi%3Doe-20-5-4988&usg=AOvVaw1tuvDn9DdnRWvQxqjd1SVL).\
-A winding is kept where the intensity, averaged over a box of side `2 smoothing` about it, is at least `floor` times the plane's mean, which drops the singularities of the dark noise. Each vortex is placed at the zero of the field's bilinear interpolant on its plaquette, in pixels with x along the columns (or in the units of `spacing`, from `origin`). The kernel is C++ (`native/cpu`), built by `uv sync`.
+A winding is kept where the intensity, averaged over a box of side `2 smoothing` about it, is at least `floor` times the plane's mean, which drops the singularities of the dark noise. Each vortex is placed at the zero of the field's bilinear interpolant on its plaquette, in pixels with x along the columns (or in the units of `spacing`, from `origin`). The box is clipped to the plane, or wraps with `periodic=True`, which also keeps the windings across the edges.\
+It runs where the field is: C++ (`native/cpu`, built by `uv sync`) for numpy, CUDA for cupy and Metal for MLX, in complex64, and returns arrays of the same kind (positions in float32 on MLX), ready for `classify_vortices`.
 
 ### Vortex clustering
 ![cluster](assets/clusters.png)

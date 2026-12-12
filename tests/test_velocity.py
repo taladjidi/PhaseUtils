@@ -1,24 +1,41 @@
-"""Closed-form tests of PhaseUtils.velocity: radial profiles, velocity,
-energies and the correlation / Bessel chain."""
+"""Closed-form tests of PhaseUtils.velocity on numpy, cupy and MLX: radial
+profiles, velocity, energies, drag force and the correlation / Bessel chain."""
 
 import numpy as np
 import pytest
 from scipy import fft
+from velocity_backends import SUM_TOLERANCE, host, library, on
 
 from PhaseUtils import velocity
 
 PROFILE_SIZES = (4, 5, 64, 65)  # pixels, even and odd
-# relative; float64 sums of at most 65^2 terms
-SUM_TOLERANCE = 1e-12
 
 VELOCITY_GRID = 64  # pixels
 PIXEL_SIZES = (0.5, 1.0, 2.0)  # unit of length per pixel
 # relative; velocity() stores float32: 2.7e-6 measured on 2026-12-12 for
 # steps of 0.5, 0.99 and 1.2 pi per pixel and every PIXEL_SIZES
 VELOCITY_TOLERANCE = 1e-5
+PLANE_WAVE = (0.3, -0.2)  # rad per pixel, (kx, ky) of the sign test
+
+VORTEX_SHAPES = ((128, 128), (127, 129))  # pixels (rows, columns)
+VORTEX_OFFSET = 0.25  # pixels, core off the pixel grid
+VORTEX_MIN_RADIUS = 2.0  # pixels, the core's lattice error is O(1)
+# |v - (-y, x) / r^2| / |v| * r^2, the central difference's error
+# dx^2 / 6 * d3(theta) of exact phase steps, interior pixels: 0.375 measured
+# on 2026-12-12 at VORTEX_SHAPES (cupy, numpy and MLX alike)
+VORTEX_LATTICE = 0.5
+
+SPECKLE_SHAPES = ((128, 160), (97, 131))  # pixels
+SPECKLE_K = (0.5, 0.8)  # rad per pixel, radius of the speckle's spectrum
+# device - numpy relative to the peak, velocity and helmholtz_decomp:
+# DEVICE_TOLERANCE measured on 2026-12-12 at SPECKLE_SHAPES (cupy on an
+# RTX 3050, MLX on an M3 Max)
+DEVICE_TOLERANCE = 2e-6
 
 SPECTRUM_GRID = (64, 65)  # pixels, (rows, columns)
 SPECTRUM_MODE = 5  # periods of the cosine across the columns
+
+DRAG_STACK = 3  # planes of the stacked drag force test
 
 GAUSSIAN_WAIST = 1.0  # m, psi = exp(-r^2 / (2 w^2))
 CORRELATION_PIXEL = 0.1  # m
@@ -30,25 +47,41 @@ WAVENUMBERS = np.array([0.5, 1.0, 2.0, 3.0]) / GAUSSIAN_WAIST  # rad/m
 CORRELATION_TOLERANCE = 1e-4
 # relative to E(k) at each WAVENUMBERS: 2.5e-5 measured, same configuration
 SPECTRUM_TOLERANCE = 3e-4
+# relative to max E(k), the float32 sum of Metal's bessel_reduce (MLX): 6.1e-7
+# measured on 2026-12-12 on an M3 Max, same configuration; float64 elsewhere
+BESSEL_SUM_TOLERANCE = {"numpy": 0.0, "cupy": 0.0, "mlx": 1e-5}
+# midpoints of a uniform k grid up to 6 / w, the Gaussian spectrum's tail
+HANKEL_STEP = 0.05 / GAUSSIAN_WAIST  # rad/m
+HANKEL_K = (np.arange(120) + 0.5) * HANKEL_STEP
+HANKEL_R = np.linspace(0, 3, 13) * GAUSSIAN_WAIST  # m
+# absolute on g(r) / g(0) <= 1: CORR_REDUCE_TOLERANCE measured on 2026-12-12
+CORR_REDUCE_TOLERANCE = 1e-3
 
 
 @pytest.mark.parametrize("n", PROFILE_SIZES)
 @pytest.mark.parametrize("offset", [(0.0, 0.0), (-0.5, -0.5), (1.3, -0.3)])
-def test_az_sum_total_is_image_sum(n, offset):
+def test_az_sum_total_is_image_sum(backend, n, offset):
     center = (n // 2 + offset[0], n // 2 + offset[1])
     image = np.random.default_rng(n).random((n, n))
-    profile = velocity.az_sum(image, center)
-    assert profile.sum() == pytest.approx(image.sum(), rel=SUM_TOLERANCE)
-    assert velocity.az_sum(np.ones((n, n)), center).sum() == n * n
-    assert np.array_equal(profile, velocity.az_sum(image, center))
+    profile = velocity.az_sum(on(image, backend), center)
+    assert library(profile) == backend
+    assert host(profile).sum() == pytest.approx(image.sum(), rel=SUM_TOLERANCE[backend])
+    ones = velocity.az_sum(on(np.ones((n, n)), backend), center)
+    assert host(ones).sum() == n * n
+    again = host(velocity.az_sum(on(image, backend), center))
+    if backend == "numpy":
+        assert np.array_equal(host(profile), again)
+    else:  # atomic adds: the order, so the last bit, changes between calls
+        assert np.allclose(host(profile), again, rtol=SUM_TOLERANCE[backend], atol=0)
 
 
 @pytest.mark.parametrize("n", PROFILE_SIZES)
-def test_az_avg_of_ones(n):
-    profile = velocity.az_avg(np.ones((n, n)), (n // 2, n // 2))
+def test_az_avg_of_ones(backend, n):
+    ones = on(np.ones((n, n)), backend)
+    profile = host(velocity.az_avg(ones, (n // 2, n // 2)))
     assert np.array_equal(profile, np.ones_like(profile))
     # no pixel lies within 0.5 of a pixel corner: bin 0 is empty and gives 0
-    profile = velocity.az_avg(np.ones((n, n)), (n // 2 - 0.5, n // 2 - 0.5))
+    profile = host(velocity.az_avg(ones, (n // 2 - 0.5, n // 2 - 0.5)))
     assert profile[0] == 0
     assert np.array_equal(profile[1:], np.ones_like(profile[1:]))
 
@@ -59,48 +92,131 @@ def test_az_avg_of_ones(n):
     [
         (0.5 * np.pi, 0.5 * np.pi),
         (0.99 * np.pi, 0.99 * np.pi),
-        # above pi per pixel np.unwrap aliases the step to step - 2 pi
+        # above pi per pixel the wrapped step aliases to step - 2 pi
         (1.2 * np.pi, -0.8 * np.pi),
     ],
 )
-def test_velocity_plane_wave(dx, step, expected_step):
+@pytest.mark.parametrize("given", ["phase", "field"])
+def test_velocity_plane_wave(backend, dx, step, expected_step, given):
     k = step / dx
     expected = expected_step / dx
     x = dx * np.arange(VELOCITY_GRID)
-    phase = np.angle(np.exp(1j * k * x))[None, :] * np.ones((VELOCITY_GRID, 1))
-    for axis, transposed in ((0, phase), (1, phase.T)):
-        u = velocity.velocity(transposed, dx)
+    field = np.exp(1j * k * x)[None, :] * np.ones((VELOCITY_GRID, 1))
+    for axis, transposed in ((0, field), (1, field.T)):
+        given_array = np.angle(transposed) if given == "phase" else transposed
+        u = velocity.velocity(on(given_array, backend), dx)
+        assert library(u) == backend
+        u = host(u)
+        assert u.shape == (2, VELOCITY_GRID, VELOCITY_GRID)
         assert np.allclose(u[axis], expected, rtol=VELOCITY_TOLERANCE, atol=0)
         assert np.allclose(u[1 - axis], 0, atol=VELOCITY_TOLERANCE * abs(expected))
 
 
-def test_energy_parseval():
+def test_velocity_sign_is_the_wave_vector(backend):
+    # exp(i (kx x + ky y)), x the column and y the row index: v = +(kx, ky)
+    y, x = np.indices((VELOCITY_GRID, VELOCITY_GRID + 1))
+    kx, ky = PLANE_WAVE
+    field = np.exp(1j * (kx * x + ky * y))
+    for given in (field, np.angle(field)):
+        u = host(velocity.velocity(on(given, backend)))
+        assert np.allclose(u[0], kx, rtol=VELOCITY_TOLERANCE, atol=0)
+        assert np.allclose(u[1], ky, rtol=VELOCITY_TOLERANCE, atol=0)
+
+
+@pytest.mark.parametrize("shape", VORTEX_SHAPES)
+def test_vortex_flow_is_one_over_r(backend, shape):
+    # psi = (x + i y) exp(-r^2 / w^2): v = (-y, x) / r^2 at every r > 0
+    sy, sx = shape
+    centre = np.array([sy / 2 - 0.5, sx / 2 - 0.5]) + VORTEX_OFFSET
+    y, x = np.indices(shape) - centre[:, None, None]
+    r2 = x**2 + y**2
+    field = (x + 1j * y) * np.exp(-r2 / (sx / 6) ** 2)
+    u = host(velocity.velocity(on(field, backend)))
+    inner = np.zeros(shape, dtype=bool)
+    inner[1:-1, 1:-1] = True  # np.gradient's one-sided edges are first order
+    kept = inner & (r2 > VORTEX_MIN_RADIUS**2)
+    error = np.hypot(*(u - np.array([-y, x]) / r2))[kept]
+    assert (error * r2[kept] ** 1.5).max() < VORTEX_LATTICE
+
+
+@pytest.mark.parametrize("shape, k_max", tuple(zip(SPECKLE_SHAPES, SPECKLE_K)))
+def test_device_is_numpy(backend, shape, k_max):
+    rng = np.random.default_rng(shape[0])
+    spectrum = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    k2 = (2 * np.pi * fft.fftfreq(shape[0]))[:, None] ** 2 + (
+        2 * np.pi * fft.fftfreq(shape[1])
+    )[None, :] ** 2
+    field = fft.ifft2(np.where(k2 < k_max**2, spectrum, 0)).astype(np.complex64)
+    field /= np.abs(field).max()
+    for given in (field, np.angle(field)):
+        expected = velocity.velocity(given)
+        got = host(velocity.velocity(on(given, backend)))
+        assert np.abs(got - expected).max() < DEVICE_TOLERANCE * np.abs(expected).max()
+    expected = velocity.helmholtz_decomp(field)
+    got = velocity.helmholtz_decomp(on(field, backend))
+    for e, g in zip(expected, got):
+        assert library(g) == backend
+        assert host(g).dtype == np.float32
+        assert np.abs(host(g) - e).max() < DEVICE_TOLERANCE * np.abs(e).max()
+
+
+def test_energy_parseval(backend):
     u_comp, u_inc = np.random.default_rng(0).random((2, 2, *SPECTRUM_GRID))
     pixels = SPECTRUM_GRID[0] * SPECTRUM_GRID[1]
     spectral = [np.sum(np.abs(fft.fft2(u)) ** 2) / pixels for u in (u_comp, u_inc)]
-    assert velocity.energy(u_comp, u_inc) == pytest.approx(spectral, rel=SUM_TOLERANCE)
+    energies = velocity.energy(on(u_comp, backend), on(u_inc, backend))
+    assert energies == pytest.approx(spectral, rel=SUM_TOLERANCE[backend])
+    spectra = velocity.energy_spectrum(on(u_comp, backend), on(u_inc, backend))
+    for spectrum, total in zip(spectra, spectral):
+        assert host(spectrum).sum() == pytest.approx(total, rel=SUM_TOLERANCE[backend])
 
 
-def test_energy_of_uniform_flow():
+def test_energy_of_uniform_flow(backend):
     k0 = 0.7  # rad per unit of length
     u = np.zeros((2, *SPECTRUM_GRID))
     u[0] = k0
     pixels = SPECTRUM_GRID[0] * SPECTRUM_GRID[1]
-    assert velocity.energy(u, 2 * u) == pytest.approx(
-        (k0**2 * pixels, 4 * k0**2 * pixels), rel=SUM_TOLERANCE
+    assert velocity.energy(on(u, backend), on(2 * u, backend)) == pytest.approx(
+        (k0**2 * pixels, 4 * k0**2 * pixels), rel=SUM_TOLERANCE[backend]
     )
 
 
-def test_energy_spectrum_of_a_cosine():
+def test_energy_spectrum_of_a_cosine(backend):
     ny, nx = SPECTRUM_GRID
     u = np.zeros((2, ny, nx))
     u[0] = np.cos(2 * np.pi * SPECTRUM_MODE * np.arange(nx) / nx)[None, :]
-    spectrum = velocity.energy_spectrum(u, u)[0]
+    spectrum = host(velocity.energy_spectrum(on(u, backend), on(u, backend))[0])
     # the modes kx = +/- SPECTRUM_MODE fill ring SPECTRUM_MODE with sum u^2
     expected = np.zeros_like(spectrum)
     expected[SPECTRUM_MODE] = ny * nx / 2
-    assert np.allclose(spectrum, expected, rtol=0, atol=SUM_TOLERANCE * ny * nx)
-    assert spectrum.sum() == pytest.approx(velocity.energy(u, u)[0], rel=SUM_TOLERANCE)
+    tolerance = SUM_TOLERANCE[backend] * ny * nx
+    assert np.allclose(spectrum, expected, rtol=0, atol=tolerance)
+
+
+def test_energy_spectrum_refuses_a_field():
+    with pytest.raises(TypeError):
+        velocity.energy_spectrum(np.ones((2, 4, 4), np.complex64), np.ones((2, 4, 4)))
+
+
+def test_drag_force_of_a_linear_potential(backend):
+    # F = -sum I grad U = -(I sum, 0) for U = x and a uniform I
+    ny, nx = SPECTRUM_GRID
+    potential = np.broadcast_to(np.arange(nx, dtype=np.float64), (ny, nx))
+    force = velocity.drag_force(on(np.ones((ny, nx)), backend), on(potential, backend))
+    assert library(force) == backend
+    assert np.allclose(host(force), [-ny * nx, 0], rtol=SUM_TOLERANCE[backend])
+    stack = np.arange(1, DRAG_STACK + 1)[:, None, None] * np.ones((ny, nx))
+    forces = host(velocity.drag_force(on(stack, backend), on(potential, backend)))
+    assert forces.shape == (DRAG_STACK, 2)
+    expected = np.stack(
+        [-np.arange(1, DRAG_STACK + 1) * ny * nx, np.zeros(DRAG_STACK)], 1
+    )
+    assert np.allclose(forces, expected, rtol=SUM_TOLERANCE[backend])
+
+
+def test_drag_force_refuses_a_field():
+    with pytest.raises(TypeError):
+        velocity.drag_force(np.ones((4, 4), np.complex64), np.ones((4, 4)))
 
 
 def centred_axis(n, d):
@@ -122,12 +238,13 @@ def gaussian_correlation(shape, d, shift=(0.0, 0.0)):
 
 
 @pytest.mark.parametrize("shape", CORRELATION_SHAPES)
-def test_gaussian_auto_correlation_and_spectrum(shape):
+def test_gaussian_auto_correlation_and_spectrum(backend, shape):
     d = CORRELATION_PIXEL
-    corr = velocity.auto_correlate(gaussian(shape, d), d)
+    corr = velocity.auto_correlate(on(gaussian(shape, d), backend), d)
+    assert library(corr) == backend
     peak = np.pi * GAUSSIAN_WAIST**2
     assert corr.shape == (2 * shape[0] - 1, 2 * shape[1] - 1)
-    assert np.abs(corr - gaussian_correlation(shape, d)).max() < (
+    assert np.abs(host(corr) - gaussian_correlation(shape, d)).max() < (
         CORRELATION_TOLERANCE * peak
     )
     k = WAVENUMBERS
@@ -135,17 +252,19 @@ def test_gaussian_auto_correlation_and_spectrum(shape):
     psi_k = 2 * np.pi * GAUSSIAN_WAIST**2 * np.exp(-(k**2) * GAUSSIAN_WAIST**2 / 2)
     expected = k / (2 * np.pi) * psi_k**2
     spectrum = velocity.bessel_reduce(k, corr, d)
-    assert np.allclose(spectrum, expected, rtol=SPECTRUM_TOLERANCE, atol=0)
+    assert library(spectrum) == backend
+    atol = BESSEL_SUM_TOLERANCE[backend] * expected.max()
+    assert np.allclose(host(spectrum), expected, rtol=SPECTRUM_TOLERANCE, atol=atol)
 
 
 @pytest.mark.parametrize("shape", CORRELATION_SHAPES)
-def test_shifted_gaussian_cross_correlation(shape):
+def test_shifted_gaussian_cross_correlation(backend, shape):
     d = CORRELATION_PIXEL
     corr = velocity.cross_correlate(
-        gaussian(shape, d), gaussian(shape, d, CROSS_SHIFT), d
+        on(gaussian(shape, d), backend), on(gaussian(shape, d, CROSS_SHIFT), backend), d
     )
     expected = gaussian_correlation(shape, d, CROSS_SHIFT)
-    assert np.abs(corr - expected).max() < CORRELATION_TOLERANCE * expected.max()
+    assert np.abs(host(corr) - expected).max() < CORRELATION_TOLERANCE * expected.max()
 
 
 def test_cross_correlate_refuses_different_shapes():
@@ -155,10 +274,32 @@ def test_cross_correlate_refuses_different_shapes():
 
 @pytest.mark.parametrize("n", (32, 33))
 @pytest.mark.parametrize("d", (0.5, 1.0))
-def test_bessel_reduce_of_a_delta(n, d):
+def test_bessel_reduce_of_a_delta(backend, n, d):
     corr = np.zeros((n, n))
     corr[n // 2, n // 2] = 1
     k = WAVENUMBERS
     # one sample at r = 0, where J0 = 1
     expected = d**2 * k / (2 * np.pi)
-    assert np.allclose(velocity.bessel_reduce(k, corr, d), expected, rtol=SUM_TOLERANCE)
+    got = host(velocity.bessel_reduce(k, on(corr, backend), d))
+    assert np.allclose(got, expected, rtol=SUM_TOLERANCE[backend])
+
+
+@pytest.mark.parametrize("shape", CORRELATION_SHAPES)
+def test_corr_reduce_of_gaussians(backend, shape):
+    # C = pi w^2 exp(-r^2 / (4 w^2)): g(r) / g(0) = exp(-r^2 / (4 w^2))
+    d = CORRELATION_PIXEL
+    g = gaussian(shape, d)
+    got = velocity.corr_reduce(HANKEL_K, HANKEL_R, on(np.stack([g, g]), backend), d)
+    assert library(got) == backend
+    expected = np.exp(-(HANKEL_R**2) / (4 * GAUSSIAN_WAIST**2))
+    assert np.abs(host(got) - expected).max() < CORR_REDUCE_TOLERANCE
+
+
+def test_ck_takes_device_vortices(backend):
+    # a lattice of alternating charges: each vortex's nearest is opposite
+    y, x = np.indices((8, 8))
+    charges = (-1.0) ** (x + y).ravel()
+    vortices = np.stack([x.ravel(), y.ravel(), charges], 1)
+    assert velocity.ck(on(vortices, backend), 1) == 0.0
+    vortices[:, 2] = 1
+    assert velocity.ck(on(vortices, backend), 1) == 1.0
