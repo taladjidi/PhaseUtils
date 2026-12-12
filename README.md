@@ -3,48 +3,33 @@
 
 ## Installation
 
-First clone the repository:
+With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-git clone https://github.com/Quantum-Optics-LKB/PhaseUtils.git
-cd PhaseUtils
+uv add git+https://github.com/Quantum-Optics-LKB/PhaseUtils
 ```
 
-Then pip install the package:
+Optional extras: `plot` (matplotlib), `contrast` (scikit-image) and `slm` (opencv-python, screeninfo). For example:
 
 ```bash
-pip install .
+uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/Quantum-Optics-LKB/PhaseUtils"
 ```
 
 ## Dependencies
 
-- `numba`
-- `cupy`
 - `numpy`
-- `skimage`
-- `numbalsoda`
-- `pyfftw`
-- `pickle`
 - `scipy`
-- `matplotlib`
-- `networkx`
+- `numba` (interim, native kernels will replace it)
+- optional: `matplotlib` (`plot`), `scikit-image` (`contrast`), `opencv-python` and `screeninfo` (`slm`)
 
 ### GPU computing
 
-For optimal speed, this code uses your GPU (graphics card) for vortex detection. For this, you need specific libraries. For Nvidia cards, you need a [CUDA](https://developer.nvidia.com/cuda-toolkit) install. For AMD cards, you need a [ROCm](https://rocmdocs.amd.com/en/latest/) install. Of course, you need to update your graphics driver to take full advantage of these. In any case we use [CuPy](cupy.dev) for the Python interface to these libraries. The routines dependant on cupy have the `_cp` postfix in their names.
-
-**The `cupy` dependency is not included in `setup.py` in order to not break installation on platforms that do not support it !**
-
-### PyFFTW
-
-The CPU based implementation uses the speedy FFT library FFTW : [PyFFTW](https://pyfftw.readthedocs.io/en/latest/). To make the best out of your computer, this library is multithreaded. By default it will use all available threads. If this is not what you want, you can disable this by setting the variable `pyfftw.config.NUM_THREADS` to a number of your choosing.
+The GPU (`cupy`, `*_cp`) functions were removed. Native kernels will bring GPU support back.
 
 ## `contrast.py`
 
 This code contains all the functions necessary to retrieve the phase from an off-axis interferogram as presented in [this preprint](https://arxiv.org/abs/2202.05764).
-It leverages the computation capabilities of GPU's to achieve ms speed for phase recovery, which allows it to be used in real time.
-It also includes fucntions (`delta_n`) to recover the non-linear index of some medium by measuring phase front deformation through Kerr effect.
-Most of the functions can run on the CPU or the GPU: the GPU variant of each function is indicated by its `_cp` postfix.
+It is fast enough for phase recovery in real time.
 
 The detailed tutorial of the process is explained in the [`demo_contrast`](examples/demo_contrast.ipynb) Jupyter notebook.
 
@@ -59,7 +44,7 @@ The last function is especially useful since transforming the field instead of i
 ## `SLM.py`
 
 A small utility to display a borderless window to control SLM and DMD's in display mode. 
-The `phase_intensity` function allows to display a modulated grating allowing to control phase and intensity of a beam according to the technique presented in [this paper](https://opg.optica.org/abstract.cfm?URI=ao-42-11-2003).
+The `phase_amplitude` function allows to display a modulated grating allowing to control phase and intensity of a beam according to the technique presented in [this paper](https://opg.optica.org/abstract.cfm?URI=ao-42-11-2003).
 
 ## `velocity.py`
 
@@ -72,18 +57,18 @@ The code contains three main routines :
 - `vortex_detection` to detect vortices
 - `cluster_vortices` to cluster vortices into dipoles and clusters of same sign vortices.
 
-A sample phase front is in the archive `v500_1_phase.zip`. It extracts to a `.txt` file.
+A sample phase front is in `examples/v500_1_phase.txt`.
 
 ### Velocity fields 
 
 ![v_inc](assets/v_inc.png)
 In the context of fluids of light, one can define the speed of the fluid as the gradient of its phase : if $E = E_0 e^{i\phi}$ then the speed of the fluid in the transverse plane is simply $v =k_0 \nabla_\perp \phi$ (with $k_0$ the wavenumber and $\nabla_\perp = \partial_x+\partial_y$).\
 The function `velocity` computes exactly this starting from a phase distribution $\phi$. Note that it also unwraps the phase to avoid potentially problematic phase jumps.\
-From this, the function `helmholtz_decomp` retrieves the compressible and incompressible flows using the Helmholtz decomposition. As the rotational is computed in the Fourier domain, this decomposition gains a lot of speed when carried out on a GPU thus if possible, we recommend its `_cp` variant.
+From this, the function `helmholtz_decomp` retrieves the compressible and incompressible flows using the Helmholtz decomposition.
 
 ### Vortex detection
 ![vortex](assets/vortex_detection.png)
-Vortex detection is carried out by brute force calculation of the circulation of the phase gradient on a 4 pixel closed contour. If a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://www.google.com/url?sa=t&rct=j&q=&esrc=s&source=web&cd=&cad=rja&uact=8&ved=2ahUKEwjB9qyC27D6AhWKZMAKHQNuD8gQFnoECBUQAQ&url=https%3A%2F%2Fopg.optica.org%2Fabstract.cfm%3Furi%3Doe-20-5-4988&usg=AOvVaw1tuvDn9DdnRWvQxqjd1SVL). Then again, this computation benefits greatly from the parallelism allowed on GPU architectures, thus we recommend using the `vortex_detection_cp` routine when possible.
+Vortex detection is carried out by brute force calculation of the circulation of the phase gradient on a 4 pixel closed contour. If a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://www.google.com/url?sa=t&rct=j&q=&esrc=s&source=web&cd=&cad=rja&uact=8&ved=2ahUKEwjB9qyC27D6AhWKZMAKHQNuD8gQFnoECBUQAQ&url=https%3A%2F%2Fopg.optica.org%2Fabstract.cfm%3Furi%3Doe-20-5-4988&usg=AOvVaw1tuvDn9DdnRWvQxqjd1SVL).
 
 ### Vortex clustering
 ![cluster](assets/clusters.png)
@@ -92,23 +77,20 @@ Once we have detected vortices, one interesting observable to compute is how the
 - Any pair of same sign vortices that are closer to each other than either is to an opposite sign vortices are put in the same cluster 
 (see [this paper](https://journals.aps.org/prl/abstract/10.1103/PhysRevLett.112.145301) for more details).
 
-In order to solve this without expensive distance matrix calculations (which we did before), we represent the vortex coordinates in a Kd-Tree using the `spatial` module of `scipy`. Since we only care about nearest neighbors, this is orders of magnitude more efficient. \
+Clustering builds a dense pair-distance matrix between the vortices, which costs $O(N^2)$ memory.\
 We then apply the first rule with `_dipoles`: `_mutual_opposite_pairs` finds the opposite-sign mutual nearest neighbors, which leave as dipoles, and this is repeated until no dipole is left.\
-Then, `_same_sign_edges` applies the second rule to the remaining vortices: two same-sign vortices are linked when they are closer to each other than either is to an opposite-sign vortex. We represent the vortices as an undirected graph through the `networkx` library, with the remaining vortices as nodes and these links as edges.\
-Finally, we only need to extract the connected components of this graph to retrieve the various clusters of vortices, which is a built-in feature of `networkx`'s `Graph` object. 
+Then, `_same_sign_edges` applies the second rule to the remaining vortices: two same-sign vortices are linked when they are closer to each other than either is to an opposite-sign vortex. These links form an undirected graph whose nodes are the remaining vortices.\
+Finally, the clusters are the connected components of this graph, found with `scipy.sparse.csgraph.connected_components`. 
 
 ### Examples and tests
 
 An overview is presented within the `examples/demo_contrast.ipynb` Jupyter notebook.
 It explains the principles of off-axis holography.
-There are also some benchmarks in `examples/tests.py` to allow you to chose the best performing implementations between GPU and CPU. A sample of real phase data is given `v500_1_phase.txt` : a 1024 by 1024 array that contains 2981 vortices. On this real data here are some typical times for a 8-core Intel Xeon / Nvidia GeForce RTX 3000 equipped laptop :
-- `vortex_detection` 50 ms
-- `vortex_detection_cp` 5 ms (1.7 ms on a RTX3090)
-- `helmholtz_decomposition` 130 ms
-- `helmholtz_decomposition_cp` 10 ms (4 ms on a RTX3090)
-- `vortex_clustering` 2.7 ms
+A sample of real phase data is given `v500_1_phase.txt` : a 1024 by 1024 array that contains 2981 vortices.
 
-These speeds (especially on the GPU) allow for practical **real time tracking of vortices**. Furthermore the clustering algorithm shows a nice $O(N~log(N))$ tested complexity.
+## License
+
+GPL-3.0, see [LICENSE](LICENSE).
 
 ## Other references
 [VortexDistributions.jl](https://github.com/AshtonSBradley/VortexDistributions.jl) A Julia based implementation of the authors of the excellent paper about clustering. Lacks the clustering routines on the main branch. 

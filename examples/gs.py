@@ -17,16 +17,16 @@ i_target = harambe / np.nanmax(harambe)
 a_target = np.sqrt(harambe)
 theta = 90
 slm_pitch = 8
-grating = grating(harambe.shape[0], harambe.shape[1], theta=theta, pitch=slm_pitch)
-phi_slm = a_target * (2 * np.pi * grating - phi_target) % (2 * np.pi)
+grat = grating(harambe.shape[0], harambe.shape[1], theta=theta, pitch=slm_pitch)
+phi_slm = a_target * (2 * np.pi * grat - phi_target) % (2 * np.pi)
 I_slm = np.ones(harambe.shape)
-angle_x = np.sin(theta * np.pi / 180) * grating.shape[1] / slm_pitch
-angle_y = np.cos(theta * np.pi / 180) * grating.shape[0] / slm_pitch
-Y, X = np.mgrid[0 : grating.shape[0], 0 : grating.shape[1]]
+angle_x = np.sin(theta * np.pi / 180) * grat.shape[1] / slm_pitch
+angle_y = np.cos(theta * np.pi / 180) * grat.shape[0] / slm_pitch
+Y, X = np.mgrid[0 : grat.shape[0], 0 : grat.shape[1]]
 # circle
 filt = (
     np.hypot(
-        X - (grating.shape[1] // 2 + angle_x), Y - (grating.shape[0] // 2 + angle_y)
+        X - (grat.shape[1] // 2 + angle_x), Y - (grat.shape[0] // 2 + angle_y)
     )
     < np.hypot(angle_x, angle_y) / 2
 )
@@ -90,7 +90,7 @@ for i in tqdm(range(N_tries), desc="Optimizing"):
     rho = i_target + mix * err_rho + noise * np.random.random(rho.shape)
     rho[rho < 0] = 0
     a = np.sqrt(rho)
-    phi_slm = a * (2 * np.pi * grating - phi) % (2 * np.pi)
+    phi_slm = a * (2 * np.pi * grat - phi) % (2 * np.pi)
 field = field_after_4f_filtering(I_slm, phi_slm, filt)
 rho = np.abs(field) ** 2
 phi = np.angle(field)

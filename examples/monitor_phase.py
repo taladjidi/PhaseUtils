@@ -1,25 +1,15 @@
 import numpy as np
-import pyfftw
+import scipy.fft
 import matplotlib.pyplot as plt
 from matplotlib import animation
 from matplotlib.widgets import Slider
 import multiprocessing
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
-import pickle
 import PhaseUtils.contrast as contrast
 import matplotlib.style as mplstyle
 from typing import Any
 
 mplstyle.use("fast")
-plt.switch_backend("Qt5Agg")
-pyfftw.interfaces.cache.enable()
-# try to load previous fftw wisdom
-try:
-    with open("fft.wisdom", "rb") as file:
-        wisdom = pickle.load(file)
-        pyfftw.import_wisdom(wisdom)
-except FileNotFoundError:
-    print("No FFT wisdom found, starting over ...")
 
 # Assumes a camera that has OpenCV-like commands to get a frame
 # like cam.read()
@@ -42,25 +32,15 @@ def monitor_fourier_fringes(cam: Any) -> None:
     # grab first frame for reference
     ret, frame = cam.read()
     # allocate array to store current picture
-    frames = pyfftw.empty_aligned(frame.shape, dtype=np.float32)
-    frames[:, :] = frame
+    frames = np.array(frame, dtype=np.float32)
     # instantiate frame handler for asynchronous acquisition
-    frames_fft = pyfftw.empty_aligned(
-        (frame.shape[0], frame.shape[1] // 2 + 1), dtype=np.complex64
-    )
-    plan_rfft = pyfftw.builders.rfft2(
-        frames, planner_effort="FFTW_PATIENT", threads=multiprocessing.cpu_count()
-    )
-    with open("fft.wisdom", "wb") as file:
-        wisdom = pyfftw.export_wisdom()
-        pickle.dump(wisdom, file)
-    plan_rfft(frames, frames_fft)
+    frames_fft = scipy.fft.rfft2(frames, workers=multiprocessing.cpu_count())
     fig, ax = plt.subplots(1, 2)
     divider0 = make_axes_locatable(ax[0])
     cax0 = divider0.append_axes("right", size="5%", pad=0.05)
     divider1 = make_axes_locatable(ax[1])
     cax1 = divider1.append_axes("right", size="5%", pad=0.05)
-    plan_rfft(frames, frames_fft)
+    frames_fft = scipy.fft.rfft2(frames, workers=multiprocessing.cpu_count())
     # initialize plot
     im0 = ax[0].imshow(np.log10(np.abs(frames_fft[0 : frames_fft.shape[0] // 2, :])))
     im1 = ax[1].imshow(np.log10(np.abs(frames_fft[frames_fft.shape[0] // 2 :, :])))
@@ -82,7 +62,7 @@ def monitor_fourier_fringes(cam: Any) -> None:
             i (int): Counter from the animate function
         """
         ret, frames[:, :] = cam.read()
-        plan_rfft(frames, frames_fft)
+        frames_fft = scipy.fft.rfft2(frames, workers=multiprocessing.cpu_count())
         im0.set_data(np.log10(np.abs(frames_fft[0 : frames_fft.shape[0] // 2, :])))
         im1.set_data(np.log10(np.abs(frames_fft[frames_fft.shape[0] // 2 :, :])))
         return im0, im1, scat0, scat1
@@ -98,12 +78,7 @@ def monitor_fourier_fringes(cam: Any) -> None:
 def monitor_phase(cam: Any):
     """Displays a pop up window to monitor in live the phase"""
     frame = cam.capture().astype(np.float32)
-    plan_rfft = pyfftw.builders.rfft2(frame)
-    plan_ifft = pyfftw.builders.ifft2(
-        frame[0 : frame.shape[0] // 2, 0 : frame.shape[1] // 2]
-    )
-    plans = (plan_rfft, plan_ifft)
-    im_fringe = contrast.im_osc_fast_t(frame, cont=False, plans=plans)
+    im_fringe = contrast.im_osc_fast_t(frame, cont=False)
     phase = contrast.angle_fast(im_fringe)
     cont = im_fringe.real * im_fringe.real + im_fringe.imag * im_fringe.imag
     fig, ax = plt.subplots(1, 2)
@@ -125,7 +100,7 @@ def monitor_phase(cam: Any):
             i (int): Counter from the animate function
         """
         frame = cam.capture_video_frame()
-        im_fringe[:, :] = contrast.im_osc_fast_t(frame, cont=False, plans=plans)
+        im_fringe[:, :] = contrast.im_osc_fast_t(frame, cont=False)
         phase[:, :] = contrast.angle_fast(im_fringe)
         cont[:, :] = im_fringe.real * im_fringe.real + im_fringe.imag * im_fringe.imag
         im0.set_data(phase)
@@ -152,11 +127,10 @@ def monitor_fourier_space(cam: any) -> None:
     # grab first frame for reference
     ret, frame = cam.read()
     # allocate array to store current picture
-    frames = pyfftw.empty_aligned(frame.shape, dtype=np.float32)
-    frames[:, :] = frame
+    frames = np.array(frame, dtype=np.float32)
     # instantiate frame handler for asynchronous acquisition
     im_fringe = contrast.im_osc_fast_t(frames, cont=False)
-    im_fft = np.abs(np.fft.fftshift(pyfftw.interfaces.numpy_fft.fft2(im_fringe)))
+    im_fft = np.abs(np.fft.fftshift(scipy.fft.fft2(im_fringe)))
     fig, ax = plt.subplots(1, 2)
     divider0 = make_axes_locatable(ax[0])
     divider1 = make_axes_locatable(ax[1])
@@ -177,7 +151,7 @@ def monitor_fourier_space(cam: any) -> None:
         """
         ret, frames[:, :] = cam.read()
         im_fringe[:, :] = contrast.im_osc_fast_t(frames, cont=False)
-        im_fft = np.abs(np.fft.fftshift(pyfftw.interfaces.numpy_fft.fft2(im_fringe)))
+        im_fft = np.abs(np.fft.fftshift(scipy.fft.fft2(im_fringe)))
         im0.set_data(np.log10(im_fft))
         im1.set_data(frames)
         return im0, im1

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "PhaseUtils"
+version = "1.0.0"
+description = "A package containing all the relevant utilities to process phase data of optical fields."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "Tangui Aladjidi" }]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=2",
+    "scipy>=1.11",
+    "numba>=0.60", # interim, native kernels replace it
+]
+
+[project.optional-dependencies]
+plot = ["matplotlib"]
+contrast = ["scikit-image"]
+slm = ["opencv-python", "screeninfo"]
+
+[project.urls]
+Repository = "https://github.com/Quantum-Optics-LKB/PhaseUtils"
+
+[dependency-groups]
+dev = ["pytest", "ruff", "ty"]
+examples = ["tqdm", "pillow", "matplotlib"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["PhaseUtils"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
