@@ -25,7 +25,7 @@ from scipy.sparse import coo_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import KDTree
 
-from PhaseUtils.kernels import Backend, classify, kernels_of
+from PhaseUtils.kernels import Backend, classify
 from PhaseUtils.vortices import VortexClusters, classify_vortices, detect_vortices
 
 # Random sets: how many vortices, and how many sets of each size.
@@ -77,6 +77,13 @@ TIE_GRID = 4
 # two opposite ones; every pairing pass pairs one dipole of a line.
 CHAIN = 4000
 CHECKERBOARD = 150
+# Device-path frames: a uniform random one (vortex count, box side in pixels,
+# seed) and a nested line (point count, ratio between successive gaps).
+UNIFORM_COUNT = 5000
+UNIFORM_BOX = 1000.0
+UNIFORM_SEED = 0
+GEOMETRIC_POINTS = 40
+GEOMETRIC_RATIO = 1.5
 BACKENDS = ("numpy", "mlx", "cupy")
 DEVICE_BACKENDS = {"mlx": Backend.METAL, "cupy": Backend.CUDA}
 # The backends whose distances are the references' float64 ones.
@@ -425,24 +432,80 @@ def test_fuzzed_skewed_sets_are_the_dense_reference_s():
         assert_classified(positions, charges, "numpy", dense_reference, ties=False)
 
 
+def spy_on_handover(monkeypatch):
+    """Return the calls of classify.on_host (their first rounds) and clusters_on_host."""
+    host_rounds, cluster_calls = [], []
+    on_host, clusters_on_host = classify.on_host, classify.clusters_on_host
+
+    def spied_on_host(host, sign, first_round=0, *args):
+        host_rounds.append(first_round)
+        return on_host(host, sign, first_round, *args)
+
+    def spied_clusters(*args):
+        cluster_calls.append(args)
+        return clusters_on_host(*args)
+
+    monkeypatch.setattr(classify, "on_host", spied_on_host)
+    monkeypatch.setattr(classify, "clusters_on_host", spied_clusters)
+    return host_rounds, cluster_calls
+
+
+def assert_same_clusters(got: VortexClusters, expected: VortexClusters):
+    """Assert two results have the same dipoles, members and offsets."""
+    for name in ("dipoles", "members", "offsets"):
+        assert getattr(got, name).tolist() == getattr(expected, name).tolist(), name
+
+
+def geometric_line():
+    """Return a nested line: gaps grow by GEOMETRIC_RATIO, charges alternate."""
+    gaps = GEOMETRIC_RATIO ** np.arange(GEOMETRIC_POINTS - 1)
+    x = np.concatenate([[0.0], np.cumsum(gaps)])
+    charges = np.where(np.arange(GEOMETRIC_POINTS) % 2 == 0, 1, -1)
+    return np.stack([x, np.zeros(GEOMETRIC_POINTS)], axis=1), charges
+
+
 @pytest.mark.parametrize("kind", ["line", "checkerboard"])
-def test_tie_chains_pair_by_index_in_few_passes(kind, backend, monkeypatch):
-    """Each vortex pairs with the next: a device runs MOST_PASSES pairing passes at most."""
+def test_tie_chains_hand_over_to_the_cpu_from_round_0_and_pair_by_index(
+    kind, backend, monkeypatch
+):
+    """A device hands a tie chain to the CPU from round 0; each vortex pairs with the next."""
     positions, charges = tie_chain(kind)
-    passes = []
-    if backend in DEVICE_BACKENDS:
-        dev = kernels_of(DEVICE_BACKENDS[backend])
-        launch = dev.launch
-
-        def counted(function, *args):
-            passes.append(function == "best_one")
-            return launch(function, *args)
-
-        monkeypatch.setattr(dev, "launch", counted)
+    host_rounds, cluster_calls = spy_on_handover(monkeypatch)
     got = classify_on(positions, charges, backend)
     assert got.dipoles.tolist() == [[i, i + 1] for i in range(0, len(charges), 2)]
     assert got.offsets.tolist() == [0]
-    assert sum(passes) <= classify.MOST_PASSES
+    if backend in DEVICE_BACKENDS:
+        assert host_rounds == [0]
+        assert not cluster_calls
+
+
+def test_a_uniform_frame_finishes_rule_1_on_the_device(backend, monkeypatch):
+    """A uniform random frame reaches DONE on the device: no handover, the CPU's result."""
+    if backend not in DEVICE_BACKENDS:
+        pytest.skip("device path only")
+    rng = np.random.default_rng(UNIFORM_SEED)
+    positions = held(rng.random((UNIFORM_COUNT, 2)) * UNIFORM_BOX, backend)
+    charges = rng.choice([-1, 1], UNIFORM_COUNT)
+    expected = classify_on(positions, charges, "numpy")
+    host_rounds, cluster_calls = spy_on_handover(monkeypatch)
+    got = classify_on(positions, charges, backend)
+    assert len(cluster_calls) == 1
+    assert not host_rounds
+    assert_same_clusters(got, expected)
+
+
+def test_a_nested_line_resumes_on_the_cpu_past_round_0(backend, monkeypatch):
+    """A geometric line exhausts the device's passes: the CPU resumes at MOST_PASSES."""
+    if backend not in DEVICE_BACKENDS:
+        pytest.skip("device path only")
+    positions, charges = geometric_line()
+    positions = held(positions, backend)
+    expected = classify_on(positions, charges, "numpy")
+    host_rounds, cluster_calls = spy_on_handover(monkeypatch)
+    got = classify_on(positions, charges, backend)
+    assert host_rounds == [classify.MOST_PASSES]
+    assert not cluster_calls
+    assert_same_clusters(got, expected)
 
 
 def test_the_kernel_refuses_bad_arguments():
