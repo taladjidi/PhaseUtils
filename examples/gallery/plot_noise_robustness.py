@@ -12,7 +12,8 @@ plane-wave reference, Poisson noise,
 :func:`PhaseUtils.contrast.im_osc_fast_t` to get the field back, then
 ``detect_vortices``. The vortices of the clean field are the truth.
 
-The noise model is Poisson shot noise only (no read noise, no quantisation).
+The sweeps use Poisson shot noise only; the last section adds the read noise,
+quantisation and saturation of a real sensor.
 ``photons`` is the mean number of photo-electrons per pixel of the reference
 arm, whose amplitude equals the field's peak: the fringes have full contrast
 at the peak.
@@ -28,6 +29,14 @@ the same 551 detections, with the same precision and recall, for (smoothing, flo
 detections but also most of the true vortices (recall 0.26). Recall alone is
 no measure at low photon counts: detections at random places reach a recall of
 0.78 at 1 photon, the dotted line of the figure.
+
+With the camera of the last section and the half radius, the precision falls
+below 0.9 when the brightest pixel is at 0.03 of the full well for the 12-bit
+camera (0.89) and the 8-bit one (0.75), against 0.01 for shot noise only
+(0.85). At 0.1 of the full well the three are within 0.94 to 0.96. At 0.003
+the 8-bit camera loses the vortices as well (recall 0.63, precision 0.05),
+and at 0.001 none of its detections is a true vortex: the brightest pixel
+then holds 11 electrons, a quarter of one 8-bit step.
 """
 
 import matplotlib.pyplot as plt
@@ -71,6 +80,20 @@ PRECISION_TOLERANCE = 0.99
 # Figure: the photons of the map, and the side of its window, px.
 MAP_PHOTONS = 30
 WINDOW = 100
+# Sony IMX264 (FLIR BFS-PGE-50S5, mono), EMVA 1288 report:
+# https://softwareservices.flir.com/BFS-PGE-50S5/latest/EMVA/EMVA.html
+FULL_WELL = 11261  # e-, saturation capacity
+READ_NOISE = 2.34  # e-, temporal dark noise
+# (label, ADC bits): Mono12 and Mono8; None is Poisson only, with no read
+# noise, no clipping and no rounding. The ADC range is assumed to span the
+# full well (gain 0 dB), so the system gain is K = (2**bits - 1) / FULL_WELL
+# DN/e-.
+CAMERAS = (("shot noise only", None), ("12 bit", 12), ("8 bit", 8))
+# Mean electrons at the brightest pixel of the clean interferogram, as a
+# fraction of FULL_WELL (the exposure).
+FILLS = (1.0, 0.3, 0.1, 0.03, 0.01, 3e-3, 1e-3)
+# Flat-frame check tolerance, in standard errors of the variance estimate.
+FLAT_SIGMAS = 5
 
 
 def load_field() -> tuple[np.ndarray, float]:
@@ -187,6 +210,33 @@ def score(
     return (len(found[1]), *match(found, truth, xi))
 
 
+def gain(bits: int) -> float:
+    """Return the system gain K in DN/e-, the ADC range spanning FULL_WELL."""
+    return (2**bits - 1) / FULL_WELL
+
+
+def camera(
+    electrons: np.ndarray, bits: int | None, rng: np.random.Generator
+) -> np.ndarray:
+    """Return the frame, in DN, of a mean electron image.
+
+    bits is the ADC depth; None gives the Poisson draw alone, in e-.
+    """
+    if bits is None:
+        return rng.poisson(electrons).astype(np.float32)
+    e = rng.poisson(electrons) + rng.normal(0, READ_NOISE, electrons.shape)
+    return np.clip(np.round(e * gain(bits)), 0, 2**bits - 1).astype(np.float32)
+
+
+def expected_variance(mean: float, bits: int) -> float:
+    """Return the EMVA 1288 variance in DN^2 at a mean of electrons.
+
+    K**2 * (mean + READ_NOISE**2) + 1/12: shot noise, read noise and the
+    quantisation of a unit step.
+    """
+    return gain(bits) ** 2 * (mean + READ_NOISE**2) + 1 / 12
+
+
 # %%
 # The clean chain
 # ---------------
@@ -282,4 +332,64 @@ for (positions, _), marker, style in (
 bx.set_xlim(lo, hi)
 bx.set_ylim(lo, hi)
 bx.set_title(f"phase at {MAP_PHOTONS} photons, filter radius {base} bins")
+plt.show()
+
+# %%
+# A real camera
+# -------------
+# The read noise and the quantisation of an IMX264-class sensor, with the
+# exposure set by how full the brightest pixel gets. First a flat frame at
+# half the full well against the EMVA 1288 linear model, then the sweep.
+flat_rng = np.random.default_rng(SEED)
+flat_mean = 0.5 * FULL_WELL
+tolerance = FLAT_SIGMAS * np.sqrt(2 / fine.size)
+for label, bits in CAMERAS:
+    if bits is None:
+        continue
+    flat = camera(np.full(fine.shape, flat_mean), bits, flat_rng)
+    measured = float(flat.var())
+    expected = expected_variance(flat_mean, bits)
+    relative = abs(measured / expected - 1)
+    print(
+        f"{label}: flat variance {measured:.4g} DN^2, expected {expected:.4g}, "
+        f"relative difference {relative:.2e} (tolerance {tolerance:.2e})"
+    )
+    assert relative <= tolerance
+
+rng = np.random.default_rng(SEED)
+camera_results = {(label, r): [] for label, _ in CAMERAS for r in radii}
+print(
+    f"{'fill':>6} {'ref e-':>8} {'camera':>16} {'radius':>6} {'found':>6} "
+    f"{'precision':>9} {'recall':>7}"
+)
+for fill in FILLS:
+    scale = fill * FULL_WELL / clean.max()
+    for label, bits in CAMERAS:
+        frame = camera(clean * scale, bits, rng)
+        for r in radii:
+            row = score(frame, r, smoothing, truth, xi)
+            camera_results[label, r].append(row)
+            print(
+                f"{fill:6.3g} {scale * peak:8.1f} {label:>16} {r:6d} {row[0]:6d} "
+                f"{row[1]:9.2f} {row[2]:7.2f}"
+            )
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained")
+for (label, _), colour in zip(
+    CAMERAS, plt.rcParams["axes.prop_cycle"].by_key()["color"]
+):
+    for r, style in zip(radii[::-1], ("-", "--")):
+        table = np.array(camera_results[label, r])
+        for ax, column in zip(axes, (1, 2)):
+            ax.semilogx(
+                FILLS,
+                table[:, column],
+                style + "o",
+                color=colour,
+                label=f"{label}, radius {r}",
+            )
+for ax, name in zip(axes, ("precision", "recall")):
+    ax.set_xlabel("brightest pixel / full well")
+    ax.set_ylabel(name)
+axes[0].legend()
 plt.show()
