@@ -31,12 +31,16 @@ no measure at low photon counts: detections at random places reach a recall of
 0.78 at 1 photon, the dotted line of the figure.
 
 With the camera of the last section and the half radius, the precision falls
-below 0.9 when the brightest pixel is at 0.03 of the full well for the 12-bit
-camera (0.89) and the 8-bit one (0.75), against 0.01 for shot noise only
-(0.85). At 0.1 of the full well the three are within 0.94 to 0.96. At 0.003
-the 8-bit camera loses the vortices as well (recall 0.63, precision 0.05),
-and at 0.001 none of its detections is a true vortex: the brightest pixel
-then holds 11 electrons, a quarter of one 8-bit step.
+below 0.9 when the brightest pixel is at 0.03 of the 12-bit range for the
+8-bit camera (0.79), and at 0.01 for the 12-bit one (0.84) and for shot noise
+only (0.84). At 0.1 of the range the three are within 0.94 to 0.96. At 0.003
+the 8-bit camera loses the vortices as well (recall 0.79, precision 0.06),
+and at 0.001 almost none of its detections is a true vortex (precision 0.01,
+recall 0.08): the brightest pixel then holds 8.7 electrons, a quarter of one
+8-bit step. The lab's frames sit at 0.85 of the range; the rows at 1.0 and 0.3
+bracket it: at the half radius all three cameras give a precision of 0.97 to
+0.98 and a recall of 0.99 at 1.0, and a precision of 0.96 to 0.99 and a recall
+of 0.98 to 0.99 at 0.3.
 """
 
 import matplotlib.pyplot as plt
@@ -83,14 +87,27 @@ WINDOW = 100
 # Sony IMX264 (FLIR BFS-PGE-50S5, mono), EMVA 1288 report:
 # https://softwareservices.flir.com/BFS-PGE-50S5/latest/EMVA/EMVA.html
 FULL_WELL = 11261  # e-, saturation capacity
-READ_NOISE = 2.34  # e-, temporal dark noise
+# Temporal dark noise, e- (FLIR source). The lab's dark tiles, measured on the
+# lab's raw 12-bit interferograms of the same IMX264, give 1.75 DN^2, i.e.
+# 2.8 e- at GAIN_12, biased by the clip at 0.
+READ_NOISE = 2.34
+# Measured on the lab's raw 12-bit interferograms of the same IMX264, photon
+# transfer from single frames: Mono12 system gain, DN/e-, from 30 to 800 DN
+# (var/mean 0.44-0.46 DN, estimator bias 0.95 corrected). The black level is
+# 0 DN (dark tiles: mean 1.8 DN, variance 1.75 DN^2), so the clip stays at 0.
+GAIN_12 = 0.47
+# The ADC saturates before the pixel: its range in e-, about 8700 e-, below
+# FULL_WELL.
+ADC_RANGE = (2**12 - 1) / GAIN_12
+# Brightest pixel of the lab's frames (3470 DN max over frames) over the
+# 12-bit range.
+LAB_FILL = 3470 / 4095
 # (label, ADC bits): Mono12 and Mono8; None is Poisson only, with no read
-# noise, no clipping and no rounding. The ADC range is assumed to span the
-# full well (gain 0 dB), so the system gain is K = (2**bits - 1) / FULL_WELL
-# DN/e-.
+# noise, no clipping and no rounding. Mono8 has the same range as Mono12, so
+# its gain is GAIN_12 / 16.
 CAMERAS = (("shot noise only", None), ("12 bit", 12), ("8 bit", 8))
 # Mean electrons at the brightest pixel of the clean interferogram, as a
-# fraction of FULL_WELL (the exposure).
+# fraction of ADC_RANGE (the exposure).
 FILLS = (1.0, 0.3, 0.1, 0.03, 0.01, 3e-3, 1e-3)
 # Flat-frame check tolerance, in standard errors of the variance estimate.
 FLAT_SIGMAS = 5
@@ -211,8 +228,8 @@ def score(
 
 
 def gain(bits: int) -> float:
-    """Return the system gain K in DN/e-, the ADC range spanning FULL_WELL."""
-    return (2**bits - 1) / FULL_WELL
+    """Return the system gain K in DN/e-, the ADC range spanning ADC_RANGE (measured gain)."""
+    return (2**bits - 1) / ADC_RANGE
 
 
 def camera(
@@ -337,11 +354,13 @@ plt.show()
 # %%
 # A real camera
 # -------------
-# The read noise and the quantisation of an IMX264-class sensor, with the
-# exposure set by how full the brightest pixel gets. First a flat frame at
-# half the full well against the EMVA 1288 linear model, then the sweep.
+# The read noise and the quantisation of an IMX264 sensor, with the exposure
+# set by how full the brightest pixel gets, as a fraction of the 12-bit range.
+# The gain is measured, not assumed, on the lab's raw frames of the same
+# camera, and the lab frames sit at ``LAB_FILL`` of the range. First a flat
+# frame at half the range against the EMVA 1288 linear model, then the sweep.
 flat_rng = np.random.default_rng(SEED)
-flat_mean = 0.5 * FULL_WELL
+flat_mean = 0.5 * ADC_RANGE
 tolerance = FLAT_SIGMAS * np.sqrt(2 / fine.size)
 for label, bits in CAMERAS:
     if bits is None:
@@ -363,7 +382,7 @@ print(
     f"{'precision':>9} {'recall':>7}"
 )
 for fill in FILLS:
-    scale = fill * FULL_WELL / clean.max()
+    scale = fill * ADC_RANGE / clean.max()
     for label, bits in CAMERAS:
         frame = camera(clean * scale, bits, rng)
         for r in radii:
@@ -389,7 +408,8 @@ for (label, _), colour in zip(
                 label=f"{label}, radius {r}",
             )
 for ax, name in zip(axes, ("precision", "recall")):
-    ax.set_xlabel("brightest pixel / full well")
+    ax.axvline(LAB_FILL, color="gray", linestyle=":", label="lab frames")
+    ax.set_xlabel("brightest pixel / 12-bit range")
     ax.set_ylabel(name)
 axes[0].legend()
 plt.show()
