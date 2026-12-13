@@ -311,6 +311,21 @@ def test_uploads_refuse_an_unprocessed_buffer(backend):
         live.close()
 
 
+def test_uploads_refuse_a_processed_frame_again(backend):
+    if backend != "cupy":
+        pytest.skip("CUDA uploads only")
+    live = _live(backend, _ring_buffer())
+    try:
+        first = live.load(0)
+        live.process(first)
+        with pytest.raises(RuntimeError, match="processed already"):
+            live.process(first)
+        live.load(1)
+        live.load(2)
+    finally:
+        live.close()
+
+
 def _injected_failure(*args, **kwargs):
     raise RuntimeError("injected failure")
 

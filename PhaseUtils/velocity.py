@@ -474,6 +474,11 @@ def bessel_reduce(k, corr, d: float):
     Returns:
         Any: The reduced correlation function as a function of k, float64,
           of corr's library.
+
+    Raises:
+        ValueError: If corr is not 2D or d is not > 0, or, on a device, corr
+          or its sums (wavenumbers times chunks of lags) have more than
+          2**31 - 1 points.
     """
     dev, corr = _backend(corr)
     k = np.asarray(_host(k), dtype=np.float64)

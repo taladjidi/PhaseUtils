@@ -257,6 +257,8 @@ class Live:
 
     def compute(self, frame, stage: Stage, wavevector: bool) -> Frame:
         """Return frame's results up to stage, possibly not yet evaluated."""
+        if self.uploads is not None and self.uploads.released(frame):
+            raise RuntimeError("frame was processed already: load its slot again")
         try:
             if self.uploads is not None:
                 self.uploads.wait(frame)
@@ -365,10 +367,15 @@ class Uploads:
         if i is not None:
             self.cp.cuda.get_current_stream().wait_event(self.loaded[i])
 
+    def released(self, frame) -> bool:
+        """Return whether frame is an upload buffer already consumed."""
+        i = self.index(frame)
+        return i is not None and not self.pending[i]
+
     def consumed(self, frame) -> None:
         """Let the copy stream refill frame's buffer once the compute stream read it."""
         i = self.index(frame)
-        if i is not None:
+        if i is not None and self.pending[i]:
             self.read[i].record(self.cp.cuda.get_current_stream())
             self.pending[i] = False
 

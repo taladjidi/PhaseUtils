@@ -358,6 +358,10 @@ def device_bessel_sum(
         max(rows // 2 + 1, rows - rows // 2),
         max(cols // 2 + 1, cols - cols // 2),
     )
+    lags = folded_shape[0] * folded_shape[1]
+    chunks = -(-lags // LAGS_PER_THREAD)
+    # before fold_one: cupy allocates its output at launch
+    device_points(k.size * chunks, "wavenumbers times chunks of lags")
     header = source("velocity", dev.DIALECT)
     (folded,) = dev.launch(
         "fold_one",
@@ -369,9 +373,6 @@ def device_bessel_sum(
         },
         {"folded": Output(folded_shape, dev.REAL)},
     )
-    lags = folded_shape[0] * folded_shape[1]
-    chunks = -(-lags // LAGS_PER_THREAD)
-    device_points(k.size * chunks, "wavenumbers times chunks of lags")
     (partial,) = dev.launch(
         "bessel_one",
         header,
