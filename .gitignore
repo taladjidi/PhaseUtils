@@ -10,3 +10,6 @@ dist/
 .ruff_cache/
 fft.wisdom
 .DS_Store
+docs/_build/
+docs/auto_examples/
+docs/sg_execution_times.rst

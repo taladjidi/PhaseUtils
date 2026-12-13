@@ -118,11 +118,11 @@ def az_sum(image, center: tuple):
 def velocity(phase, dx: float = 1):
     """Returns the velocity, the phase gradient, of a phase or a field.
 
-    For a field psi this is the superfluid velocity Im(conj(psi) grad psi) /
-    |psi|^2, taken from psi's phase: the step along each link is the phase
+    For a field psi this is the superfluid velocity ``Im(conj(psi) grad psi) /
+    |psi|^2``, taken from psi's phase: the step along each link is the phase
     difference wrapped into [-pi, pi] (np.unwrap's), and a point's derivative
     the mean of its two links' (np.gradient's central difference; one link at
-    an edge). A plane wave exp(i k x) gives exactly k for |k dx| < pi.
+    an edge). A plane wave exp(i k x) gives exactly k for ``|k dx| < pi``.
 
     Args:
         phase (Any): The field's phase (real) or the field itself (complex),
@@ -145,7 +145,7 @@ def velocity(phase, dx: float = 1):
 def helmholtz_decomp(field, plot=False, dx: float = 1) -> tuple:
     """Decomposes a field's flow into compressible and incompressible velocities
 
-    The velocity is weighted by the amplitude, |field| * grad(phase), and
+    The velocity is weighted by the amplitude, ``|field| * grad(phase)``, and
     projected with periodic boundaries in float32. The uniform flow (k = 0)
     is both divergence and curl free: it is put in v_inc.
 
@@ -232,8 +232,8 @@ def energy(ucomp, uinc) -> tuple[float, float]:
     """Computes the total energy contained in the given compressible
     and incompressible velocities
 
-    The energy of u is sum_k |FFT(u)|^2 / (pixel count) over the full
-    spectrum and both components, which is sum |u|^2 over the pixels by
+    The energy of u is ``sum_k |FFT(u)|^2 / (pixel count)`` over the full
+    spectrum and both components, which is ``sum |u|^2`` over the pixels by
     Parseval: it is computed in real space.
 
     Args:
@@ -337,7 +337,7 @@ def drag_force(psi, U):
     F = -sum over the pixels of I grad U, grad U per pixel (np.gradient).
 
     Args:
-        psi (Any): Intensity map |psi|^2 (real), (ny, nx) or a stack
+        psi (Any): Intensity map ``|psi|^2`` (real), (ny, nx) or a stack
           (..., ny, nx), of numpy, cupy or MLX.
         U (Any): Potential map (ny, nx), on psi's device or the host; a
           complex one is taken as its real part.
@@ -498,7 +498,7 @@ def _velocity_correlation(u, d: float):
 def kinetic_spectrum(k, psi, d: float):
     """Compute the kinetic energy spectrum of a field using a bessel reduce.
 
-    The velocity is weighted by the amplitude, sqrt(rho) v = |psi| grad(phase),
+    The velocity is weighted by the amplitude, ``sqrt(rho) v = |psi| grad(phase)``,
     as in helmholtz_decomp: E(k) is the bessel_reduce of 0.5 (C_vx + C_vy), the
     mean auto-correlation of its two components. See Bradley & Anderson,
     Phys. Rev. X 2, 041001 (2012), https://arxiv.org/abs/1204.1103.

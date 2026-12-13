@@ -357,7 +357,7 @@ def phase_amplitude(
           cupy or mlx array.
         phase (Any): Phase mask in rad, same shape and array library as amp.
         grat (Any, optional): Grating in units of its period, same shape and
-          array library as amp. Defaults to grating(*amp.shape, theta, pitch)
+          array library as amp. Defaults to ``grating(*amp.shape, theta, pitch)``
           of amp's backend.
         theta (int, optional): Angle of the grating in degrees, used when
           grat is None. Defaults to 45.
@@ -559,53 +559,53 @@ def error_diffusion_dithering(
     1200x1920 in float32 (7.7 against 10.6 ms on an RTX 3050 with a
     4-core Ryzen, 3.6 against 13.3 ms on Apple Metal).
 
-    Floyd-Steinberg:
+    Floyd-Steinberg::
 
               *  7
            3  5  1      / 16
 
-    Jarvis-Judice-Ninke:
+    Jarvis-Judice-Ninke::
 
               *  7  5
         3  5  7  5  3
         1  3  5  3  1   / 48
 
-    Stucki:
+    Stucki::
 
               *  8  4
         2  4  8  4  2
         1  2  4  2  1   / 42
 
-    Burkes:
+    Burkes::
 
               *  8  4
         2  4  8  4  2   / 32
 
 
-    Sierra3:
+    Sierra3::
 
               *  5  3
         2  4  5  4  2
            2  3  2      / 32
 
-    Sierra2:
+    Sierra2::
 
               *  4  3
         1  2  3  2  1   / 16
 
-    Sierra-2-4A:
+    Sierra-2-4A::
 
               *  2
            1  1         / 4
 
-    Stevenson-Arce:
+    Stevenson-Arce::
 
                       *   .  32
         12   .   26   .  30   .  16
         .   12    .  26   .  12   .
         5    .   12   .  12   .   5    / 200
 
-    Atkinson:
+    Atkinson::
 
               *   1   1    / 8
           1   1   1

@@ -285,7 +285,7 @@ def im_osc(
     Automatically detects the oscillating component in Fourier space: the
     fringe peak must lie outside the disk of radius Ny // 4 around DC.
 
-    For an interferogram I = |E_ref exp(-i k_c.r) + E|^2 with k_c in the
+    For an interferogram ``I = |E_ref exp(-i k_c.r) + E|^2`` with k_c in the
     upper half of the rfft2 spectrum, the oscillating component is
     conj(E_ref) * E, with its global phase set to zero at the image centre
     (Ny // 2, Nx // 2). Needs scikit-image (extra `contrast`), and matplotlib
@@ -296,7 +296,7 @@ def im_osc(
     :param bool cont: Returns or not the continuons component
     :param bool plot: Plots a visualization of the analysis result
     :return np.ndarray: The oscillating component of the image, or both
-    components
+        components
 
     """
     from skimage import filters, measure, morphology
@@ -473,7 +473,7 @@ def im_osc_fast(
 
     Fast field recovery assuming ideal reference angle i.e minimum fringe
     size of sqrt(2) pixels: the fringe peak sits at `center` in the rfft2
-    spectrum. For an interferogram I = |E_ref exp(-i k_c.r) + E|^2 whose
+    spectrum. For an interferogram ``I = |E_ref exp(-i k_c.r) + E|^2`` whose
     carrier k_c points to `center`, the field is conj(E_ref) * E: the bins
     of the open disk of radius `radius` about `center`, moved to frequency
     0. For a 2D image its global phase is set to zero at the image centre
@@ -491,7 +491,7 @@ def im_osc_fast(
     Returns:
         Any: Recovered field, complex64, shape (..., Ny, Nx), or
             (im_cont, field) if cont, where im_cont is the real low-pass part
-            |E_ref|^2 + |E|^2 of the interferogram; arrays of im's backend.
+            ``|E_ref|^2 + |E|^2`` of the interferogram; arrays of im's backend.
     """
     image = tuple(im.shape[-2:])
     if radius == 0:
@@ -544,7 +544,7 @@ def im_osc_fast_t(
     Returns:
         Any: Recovered field, complex64, shape (..., Ny // 2, Nx // 2), or
             (im_cont, field) if cont, where im_cont is the real low-pass part
-            |E_ref|^2 + |E|^2 on the same grid; arrays of im's backend.
+            ``|E_ref|^2 + |E|^2`` on the same grid; arrays of im's backend.
     """
     image = tuple(im.shape[-2:])
     where = _decimated_band(image, radius, center)
@@ -565,7 +565,7 @@ def carrier_offset(
 ) -> Any:
     """Return the wavevector of the field about the fixed carrier, (kx, ky).
 
-    The centroid of |rfft2(im)| over im_osc_fast_t's band (the open disk of
+    The centroid of ``|rfft2(im)|`` over im_osc_fast_t's band (the open disk of
     `radius` bins about `center`), minus `center`, in rad per unit of
     `pitch`: kx = 2 pi d_col / (Nx pitch) along columns, ky = 2 pi d_row /
     (Ny pitch) along rows. A probe tilted by (kx, ky) off the reference's
