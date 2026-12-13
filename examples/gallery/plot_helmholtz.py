@@ -38,6 +38,10 @@ VORTEX = (0.3, 0.2)
 UNIFORM_TOLERANCE = 1e-6
 MODULATION_TOLERANCE = 5e-4
 PARSEVAL_TOLERANCE = 1e-6
+# The vortex's compressible / incompressible energy: a point vortex's azimuthal
+# flow 1/r has zero divergence, so its compressible energy vanishes; the
+# density-weighted core leaves a small residue, measured 3.08e-3.
+COMP_FRACTION_TOLERANCE = 1e-2
 
 
 def grid(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -95,6 +99,7 @@ velo, v_inc, v_comp = helmholtz_decomp(field)
 e_comp, e_inc = energy(v_comp, v_inc)
 s_comp, s_inc = energy_spectrum(v_comp, v_inc)
 print(f"vortex: compressible / incompressible energy = {e_comp / e_inc:.2e}")
+assert e_comp / e_inc < COMP_FRACTION_TOLERANCE
 for name, rings, total in (("comp", s_comp, e_comp), ("inc", s_inc, e_inc)):
     print(f"sum of the {name} rings / energy - 1 = {rings.sum() / total - 1:.1e}")
     assert abs(rings.sum() / total - 1) < PARSEVAL_TOLERANCE

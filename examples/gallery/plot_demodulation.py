@@ -27,6 +27,8 @@ WAIST = 40.0
 TILT_BINS = (3, -5)
 # Curvature of the probe's wavefront, rad / px^2: a lens-like phase to recover.
 CURVATURE = 2e-4
+# The probe's constant phase, rad: the recovery sets the phase at the centre to 0.
+PROBE_PHASE = 0.7
 # Where the probe is bright enough for its phase to be compared: |E| over its
 # maximum.
 BRIGHT = 0.1
@@ -34,6 +36,9 @@ BRIGHT = 0.1
 # phase in rad, wavevector relative.
 PHASE_TOLERANCE = 1e-5
 WAVEVECTOR_TOLERANCE = 1e-5
+# Amplitude ratio |field| / |truth| - 1: the band's decimation scale makes the
+# field E_ref * E with E_ref = 1; measured 1.3e-6.
+AMPLITUDE_TOLERANCE = 1e-5
 
 
 def grid(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
@@ -50,7 +55,9 @@ def wavevector(bins: tuple[int, int], shape: tuple[int, int]) -> np.ndarray:
 def probe(x: np.ndarray, y: np.ndarray, k: np.ndarray) -> np.ndarray:
     """Return a tilted, curved Gaussian probe field."""
     envelope = np.exp(-(x**2 + y**2) / WAIST**2)
-    return envelope * np.exp(1j * (k[0] * x + k[1] * y + CURVATURE * (x**2 + y**2)))
+    return envelope * np.exp(
+        1j * (k[0] * x + k[1] * y + CURVATURE * (x**2 + y**2) + PROBE_PHASE)
+    )
 
 
 def interferogram(field: np.ndarray, k_c: np.ndarray, x, y) -> np.ndarray:
@@ -82,6 +89,9 @@ bright = np.abs(truth) > BRIGHT * np.abs(truth).max()
 phase_error = np.abs(np.angle(field * np.conj(truth)))[bright].max()
 print(f"largest phase error where the probe is bright: {phase_error:.2e} rad")
 assert phase_error < PHASE_TOLERANCE
+amplitude_error = np.abs(np.abs(field) / np.abs(truth) - 1)[bright].max()
+print(f"largest amplitude error where the probe is bright: {amplitude_error:.2e}")
+assert amplitude_error < AMPLITUDE_TOLERANCE
 
 # %%
 # The carrier offset
