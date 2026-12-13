@@ -9,8 +9,8 @@ indexed ``(i, j)``: :func:`PhaseUtils.SLM.mgrid` the indices,
 :func:`PhaseUtils.SLM.hyper_gaussian` a beam profile,
 :func:`PhaseUtils.SLM.vortex` and :func:`PhaseUtils.SLM.lens` phase masks
 wrapped to (-pi, pi], and :func:`PhaseUtils.SLM.error_diffusion_dithering`
-quantizes a grey image to integers. Each is checked here against its closed
-form.
+quantizes a grey image to integers. The disk, vortex, lens and dithering are
+checked here against their closed forms; the other patterns are drawn.
 """
 
 import matplotlib.pyplot as plt
@@ -53,6 +53,9 @@ LENS_TOLERANCE = 1e-15
 # Tolerance on the dithered mean, grey levels: measured on the CPU backend:
 # 3.2e-4.
 DITHER_TOLERANCE = 1e-3
+# A grey level halfway between two integers: plain rounding moves its mean by
+# 0.5, error diffusion keeps it (measured on the CPU backend: 0.0 on SHAPE).
+HALF_GREY = 127.5
 
 
 def wrap(phase: np.ndarray) -> np.ndarray:
@@ -118,6 +121,11 @@ error = abs(float(dithered.mean()) - float(image.mean()))
 print(f"dithering: mean error {error:.1e} grey levels")
 assert np.array_equal(dithered, np.round(dithered))
 assert error < DITHER_TOLERANCE
+# On a uniform half grey, plain rounding would be off by 0.5 grey level.
+half = np.full(SHAPE, HALF_GREY)
+half_error = abs(float(error_diffusion_dithering(half).mean()) - HALF_GREY)
+print(f"dithering a uniform {HALF_GREY}: mean error {half_error:.1e}")
+assert half_error < DITHER_TOLERANCE
 
 # %%
 # The patterns
