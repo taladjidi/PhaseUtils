@@ -14,6 +14,7 @@ vortex; the vortices are first found in the field they make with
 import matplotlib.pyplot as plt
 import numpy as np
 
+from PhaseUtils.velocity import helmholtz_decomp
 from PhaseUtils.vortices import (
     classify_vortices,
     cluster_barycenters,
@@ -47,6 +48,10 @@ VORTICES = OFF_GRID + np.array(
 )
 # The cluster sizes the rules give, from 1 up: one of each.
 SIZES = [1, 1, 1]
+# Streamline density of the figure (matplotlib's streamplot, dimensionless).
+STREAM_DENSITY = 2
+# Colours of the figure: + vortices and their cluster links, - ones, dipoles.
+PLUS, MINUS, DIPOLE = "r", "b", "g"
 # Tolerance on a found position, px: the cores' product is not bilinear, and
 # the CPU backend put the vortices up to 0.056 px off.
 POSITION_TOLERANCE = 0.1
@@ -80,8 +85,9 @@ def planted_index(positions: np.ndarray, planted: np.ndarray) -> np.ndarray:
 # Positions come back in pixels with the origin at (row 0, column 0); the
 # grid's ``origin`` puts them in the frame the vortices were placed in.
 x, y = grid(SHAPE)
+field = field_of(VORTICES, x, y)
 found = detect_vortices(
-    field_of(VORTICES, x, y),
+    field,
     smoothing=SMOOTHING,
     origin=(-(SHAPE[1] // 2), -(SHAPE[0] // 2)),
 )
@@ -120,19 +126,41 @@ assert np.abs(barys[largest] - centre).max() < POSITION_TOLERANCE
 assert abs(radii[largest] - radius) < 2 * POSITION_TOLERANCE
 
 # %%
-# The figure: each cluster in its own colour, the dipole joined by a line.
-fig, ax = plt.subplots(figsize=(5, 5), layout="constrained")
+# The figure
+# ----------
+# The incompressible speed under its streamlines (see
+# :func:`~PhaseUtils.velocity.helmholtz_decomp`), + vortices in red, - ones in
+# blue, each cluster's members joined in their colour to its barycentre, and
+# dipoles joined in green; beside it the cluster-size histogram.
+_, v_inc, _ = helmholtz_decomp(field)
+fig, (ax, ax_hist) = plt.subplots(1, 2, figsize=(10, 4.5), layout="constrained")
+extent = (x.min(), x.max(), y.max(), y.min())
+im = ax.imshow(np.hypot(*v_inc), cmap="viridis", extent=extent)
+ax.streamplot(
+    x, y, v_inc[0], v_inc[1], density=STREAM_DENSITY, color="w", linewidth=0.5
+)
 for c in range(len(clusters.offsets) - 1):
     members = clusters.members[clusters.offsets[c] : clusters.offsets[c + 1]]
-    ax.scatter(*found.positions[members].T, s=60, label=f"cluster {c}")
+    colour = PLUS if found.charges[members[0]] > 0 else MINUS
+    for m in members:
+        ax.plot(*np.stack([found.positions[m], barys[c]]).T, color=colour)
+    ax.scatter(*found.positions[members].T, s=40, color=colour, zorder=3)
 for i, j in clusters.dipoles:
-    ax.plot(*found.positions[[i, j]].T, "k-o", label="dipole")
-for (px, py), charge in zip(found.positions, found.charges):
-    ax.annotate(f"{charge:+d}", (px, py), textcoords="offset points", xytext=(5, 5))
-ax.set_xlim(x.min(), x.max())
-ax.set_ylim(y.max(), y.min())
-ax.set_aspect("equal")
+    ax.plot(*found.positions[[i, j]].T, "-o", color=DIPOLE, zorder=3)
+handles = [
+    ax.plot([], [], "-o", color=colour, label=label)[0]
+    for colour, label in ((DIPOLE, "Dipoles"), (PLUS, "Plus"), (MINUS, "Minus"))
+]
+ax.legend(handles=handles, loc="lower right")
+ax.set_xlim(extent[:2])
+ax.set_ylim(extent[2:])
+ax.set_title(r"Incompressible velocity $v^{inc}$")
 ax.set_xlabel("x (px)")
 ax.set_ylabel("y (px)")
-ax.legend(loc="lower right")
+fig.colorbar(im, ax=ax, label=r"$|v^{inc}|$")
+ax_hist.stairs(hist, edges, fill=True)
+ax_hist.set_xticks(np.arange(1, len(hist) + 1))
+ax_hist.set_xlabel("Size of cluster")
+ax_hist.set_ylabel("Number of clusters")
+ax_hist.set_title("Histogram of cluster size")
 plt.show()
