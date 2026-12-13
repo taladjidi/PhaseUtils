@@ -57,7 +57,9 @@ MOST_PASSES = 8
 # ctl's entries and rule 1's phases (classify.h CLASSIFY_ROUND ...).
 ROUND, PHASE = 0, 1
 CTL = 3
-START, PASS, DONE, HANDOVER = 0, 1, 2, 3
+DONE = 2  # classify.h CLASSIFY_DONE
+# Arrays read back from the device ahead of ctl: partner, round, sign.
+READBACK = 3
 # Vortices in a grid cell at most before the CPU takes rule 1 from round 0:
 # a crowded cell (a dense core in a wide box) makes each of its vortices
 # scan it all; uniform frames hold at most about 12 (CELL_OCCUPANCY 2).
@@ -222,14 +224,21 @@ def search_inputs(run: dict, grid: dict, rest: dict) -> dict:
     }
 
 
-def nearest(dev: ModuleType, run: dict, grid: dict, near: list, ctl, counts) -> tuple:
+def nearest(dev: ModuleType, run: dict, grid: dict, last: tuple) -> tuple:
     """Queue a pass's searches: nearest_one in state ctl if counts is None (the first
     pass), else nearest_settle_one, which settles the last pass (counts, ctl) first.
+
+    Args:
+        dev (ModuleType): The backend.
+        run (dict): The call's arrays.
+        grid (dict): The grid (build_grid).
+        last (tuple): near, ctl and counts, the state the previous pass left.
 
     Returns:
         tuple: near, witness and tied, and the pass's state.
     """
     n, header = run["n"], run["header"]
+    near, ctl, counts = last
     near_in = dict(zip([f"{name}_in" for name in NEAR_NAMES], near, strict=True))
     outputs = {
         name: Output((n,), dtype)
@@ -250,7 +259,7 @@ def nearest(dev: ModuleType, run: dict, grid: dict, near: list, ctl, counts) -> 
         return near, ctl
 
 
-def one_pass(dev: ModuleType, run: dict, grid: dict, near: list, ctl, counts) -> tuple:
+def one_pass(dev: ModuleType, run: dict, grid: dict, last: tuple) -> tuple:
     """Queue rule 1's pass that ctl, as the last pass's counts settle it, says: a
     round's searches if it starts one, then a pairing.
 
@@ -258,15 +267,15 @@ def one_pass(dev: ModuleType, run: dict, grid: dict, near: list, ctl, counts) ->
         dev (ModuleType): The backend.
         run (dict): The call's arrays, partner and round updated.
         grid (dict): The grid (build_grid).
-        near (list): near, witness and tied, as nearest_one left them.
-        ctl: Rule 1's state (classify.h) before the last pass.
-        counts: The last pass's counts (count_one), None before the first.
+        last (tuple): near (witness and tied, as nearest_one left them), ctl (rule 1's
+            state before the last pass) and counts (the last pass's, None before the
+            first), the state the previous pass left.
 
     Returns:
         tuple: near, as nearest_one leaves it; the state the pass ran in; its counts.
     """
     n, header = run["n"], run["header"]
-    near, ctl = nearest(dev, run, grid, near, ctl, counts)
+    near, ctl = nearest(dev, run, grid, last)
     (best,) = dev.launch(
         "best_one",
         header,
@@ -324,9 +333,10 @@ def dipoles(dev: ModuleType, run: dict):
             },
         },
     )
-    counts = None
+    last = (near, ctl, None)
     for _ in range(MOST_PASSES):
-        near, ctl, counts = one_pass(dev, run, grid, near, ctl, counts)
+        last = one_pass(dev, run, grid, last)
+    _, ctl, counts = last
     (ctl,) = dev.launch(
         "settle_one",
         header,
@@ -429,6 +439,10 @@ def clusters_on_host(
     p = np.ascontiguousarray(positions, dtype=np.float64)
     sign = np.ascontiguousarray(sign, dtype=np.int8)
     partner = np.ascontiguousarray(partner, dtype=np.int32)
+    if p.shape != (len(sign), 2) or partner.shape != (len(sign),):
+        raise ValueError(
+            f"positions {p.shape}, signs {sign.shape} and partners {partner.shape} do not fit"
+        )
     root = np.empty(len(sign), dtype=np.int32)
     work = ctypes.c_uint64()
     status = native_clusters()(
@@ -485,8 +499,8 @@ def on_device(dev: ModuleType, positions, charges) -> tuple[np.ndarray, ...]:
     }
     ctl = dipoles(dev, run)
     found = dev.to_host(xp.concatenate([run["partner"], run["round"], sign, ctl]))
-    partner, rounds, sign = found[:n], found[n : 2 * n], found[2 * n : 3 * n]
-    round_no, phase = found[3 * n + ROUND], found[3 * n + PHASE]
+    partner, rounds, sign = found[: READBACK * n].reshape(READBACK, n)
+    round_no, phase = found[READBACK * n + ROUND], found[READBACK * n + PHASE]
     # The round left unsettled (none if rule 1 is done) goes back to the CPU.
     undone = rounds == round_no
     partner, rounds = (np.where(undone, -1, a) for a in (partner, rounds))
@@ -512,6 +526,7 @@ def classify_vortices(positions, charges) -> tuple[np.ndarray, ...]:
     if backend is not Backend.CPU:
         return on_device(kernels_of(backend), positions, charges)
     p = np.ascontiguousarray(positions, dtype=np.float64)
-    lower, upper = (p.min(axis=0), p.max(axis=0)) if n else (np.zeros(2),) * 2
+    xy = np.ascontiguousarray(p.T)
+    lower, upper = (xy.min(axis=1), xy.max(axis=1)) if n else (np.zeros(2),) * 2
     check_box(lower, upper)
     return on_host(p, signs(charges, np.int8))[:3]

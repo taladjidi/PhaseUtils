@@ -678,3 +678,11 @@ def test_shapes_that_do_not_fit_raise():
         classify_vortices(np.zeros((3, 2)), np.ones(2))
     with pytest.raises(ValueError):
         classify_vortices(np.zeros((3, 3)), np.ones(3))
+
+
+def test_clusters_on_host_rejects_mismatched_lengths():
+    """Three positions and signs with two partners raise ValueError."""
+    with pytest.raises(ValueError):
+        classify.clusters_on_host(
+            np.zeros((3, 2)), np.ones(3, dtype=np.int8), np.full(2, -1, np.int32)
+        )

@@ -644,8 +644,9 @@ int phaseutils_cpu_classify_clusters(const double *positions, const int8_t *sign
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     }
     try {
-        // Rule 2 reads partner only: the dipoles are the caller's, as given.
-        Classify s{positions, sign, n, const_cast<std::int32_t *>(partner), nullptr,
+        // Rule 2 reads partner only; a copy keeps the caller's const array const.
+        std::vector<std::int32_t> partners(partner, partner + n);
+        Classify s{positions, sign, n, partners.data(), nullptr,
                    {}, {}, {}, {}, {}, {}, {}, {}, {}};
         int status = clusters(s, root);
         if (work != nullptr) {
