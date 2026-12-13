@@ -101,6 +101,15 @@ def timed_later(backend: Backend, function, inputs: tuple, repeats: int):
     return ms, out, where(out, backend)
 
 
+def load(live: Live, slot: int):
+    """live.load(slot); on CUDA, then release the buffer as process would."""
+    frame = live.load(slot)
+    if live.uploads is not None:
+        live.uploads.wait(frame)
+        live.uploads.consumed(frame)
+    return frame
+
+
 def process(live: Live, stage: Stage, wavevector: bool = False):
     """Slot 1 through live up to stage."""
     return live.process(live.load(1), stage, wavevector)
@@ -120,7 +129,7 @@ def bench(backend: Backend, buffer: np.ndarray, repeats: int) -> list[tuple]:
     )
     table = []
     try:
-        load_ms, _ = median_ms(backend, functools.partial(live.load, 1), repeats)
+        load_ms, _ = median_ms(backend, functools.partial(load, live, 1), repeats)
         cumulative = {}
         for stage in (Stage.FRAME, Stage.FIELD, Stage.PHASE):
             run = functools.partial(process, live, stage)
