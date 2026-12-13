@@ -3,6 +3,10 @@
 // native/cpu/velocity.cpp, and its Bessel sums in REAL (binary64 on CUDA,
 // float32 on Metal). Each *_one function is a kernel's body for thread i.
 // Written against the dialect words of PhaseUtils/kernels/device.py.
+//
+// Indices are int: kernels/velocity.py keeps a launch's threads and a plane's
+// points to LIMIT (2^31 - 1). A second plane is reached through its pointer,
+// as plane + i overflows an int past 2^30 points a plane.
 
 #define VELOCITY_PI 3.14159265358979323846f
 #define VELOCITY_TWO_PI 6.28318530717958647692f
@@ -59,6 +63,7 @@ DEVICE void velocity_gradient(int i, GLOBAL const velocity_complex *field,
                               GLOBAL const float *phase, GLOBAL const int *size,
                               GLOBAL const float *scale, GLOBAL float *out) {
     int rows = size[0], cols = size[1];
+    GLOBAL float *out_y = out + rows * cols;
     int r = i / cols, c = i - r * cols;
     float vx = velocity_derivative(field, phase, r * cols, c, cols, 1, scale[0]);
     float vy = velocity_derivative(field, phase, c, r, rows, cols, scale[0]);
@@ -69,7 +74,7 @@ DEVICE void velocity_gradient(int i, GLOBAL const velocity_complex *field,
         vy *= amplitude;
     }
     out[i] = vx;
-    out[rows * cols + i] = vy;
+    out_y[i] = vy;
 }
 
 DEVICE void phase_gradient_one(int i, GLOBAL const float *phase, GLOBAL const int *size,
@@ -94,9 +99,11 @@ DEVICE void longitudinal_one(int i, GLOBAL const velocity_complex *spectrum,
                              GLOBAL const int *size, GLOBAL velocity_complex *out) {
     int rows = size[0], cols = size[1], halves = cols / 2 + 1;
     int r = i / halves, c = i - r * halves, plane = rows * halves;
+    GLOBAL const velocity_complex *spectrum_y = spectrum + plane;
+    GLOBAL velocity_complex *out_y = out + plane;
     float kx = (float)c / (float)cols, ky = velocity_frequency(r, rows);
     float k2 = kx * kx + ky * ky;
-    velocity_complex x = spectrum[i], y = spectrum[plane + i];
+    velocity_complex x = spectrum[i], y = spectrum_y[i];
     float re = 0.0f, im = 0.0f;
     if (k2 > 0.0f) {
         re = (kx * VELOCITY_RE(x) + ky * VELOCITY_RE(y)) / k2;
@@ -104,8 +111,8 @@ DEVICE void longitudinal_one(int i, GLOBAL const velocity_complex *spectrum,
     }
     VELOCITY_RE(out[i]) = kx * re;
     VELOCITY_IM(out[i]) = kx * im;
-    VELOCITY_RE(out[plane + i]) = ky * re;
-    VELOCITY_IM(out[plane + i]) = ky * im;
+    VELOCITY_RE(out_y[i]) = ky * re;
+    VELOCITY_IM(out_y[i]) = ky * im;
 }
 
 // corr (rows, cols), zero lag at (rows / 2, cols / 2); size = {rows, cols,
@@ -179,7 +186,8 @@ DEVICE float velocity_j0(float x) {
 
 // partial (k count, chunks): thread (w, t) sums folded[j] J0(kd[w] |lag j|)
 // over the folded lags j of chunk t; size = {folded rows, folded cols,
-// chunks, lags a chunk}.
+// chunks, lags a chunk}. |lag|^2 is a REAL: a * a overflows an int from a
+// lag of 46341.
 DEVICE void bessel_one(int i, GLOBAL const REAL *folded, GLOBAL const REAL *kd,
                        GLOBAL const int *size, GLOBAL REAL *partial) {
     int fcols = size[1], chunks = size[2], per = size[3];
@@ -189,7 +197,7 @@ DEVICE void bessel_one(int i, GLOBAL const REAL *folded, GLOBAL const REAL *kd,
     REAL k = kd[w], sum = 0;
     for (int j = t * per; j < last; ++j) {
         int a = j / fcols, b = j - a * fcols;
-        sum += folded[j] * velocity_j0(k * sqrt((REAL)(a * a + b * b)));
+        sum += folded[j] * velocity_j0(k * sqrt((REAL)a * a + (REAL)b * b));
     }
     partial[i] = sum;
 }

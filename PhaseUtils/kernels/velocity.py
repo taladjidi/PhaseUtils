@@ -35,7 +35,8 @@ REAL32 = np.dtype(np.float32)
 # Folded lags a device thread of bessel_sum adds up: about 2000 threads a
 # wavenumber for the 1080 x 1920 field's correlation (not tuned).
 LAGS_PER_THREAD = 1024
-# Points a launch takes at most: its flat indices are int32.
+# Points a device launch or plane takes at most: shared_source/velocity.h's
+# flat indices are int32.
 LIMIT = 2**31 - 1
 
 
@@ -54,6 +55,21 @@ def plane_shape(A) -> tuple[int, int]:
         raise ValueError(f"the velocity takes {LIMIT} points at most, not {A.shape}")
     else:
         return int(A.shape[0]), int(A.shape[1])
+
+
+def device_points(count: int, what: str) -> int:
+    """Return count, or raise if a device kernel cannot index that many points.
+
+    Raises:
+        ValueError: If count is over LIMIT.
+    """
+    if count > LIMIT:
+        raise ValueError(
+            f"the velocity's device kernels take {LIMIT} points at most, not "
+            f"{count} ({what})"
+        )
+    else:
+        return count
 
 
 @functools.cache
@@ -162,7 +178,8 @@ def longitudinal(spectrum, cols: int):
             spectrum's backend.
 
     Raises:
-        ValueError: If the spectrum's shape does not fit cols.
+        ValueError: If the spectrum's shape does not fit cols, or a device's
+            spectrum has more than LIMIT points a plane.
     """
     rows = int(spectrum.shape[1])
     if tuple(spectrum.shape) != (2, rows, cols // 2 + 1) or rows < 1:
@@ -183,7 +200,7 @@ def longitudinal(spectrum, cols: int):
             (out,) = dev.launch(
                 "longitudinal_one",
                 source("velocity", dev.DIALECT),
-                rows * (cols // 2 + 1),
+                device_points(rows * (cols // 2 + 1), "a spectrum's plane"),
                 {
                     "spectrum": dev.cast(spectrum, FIELD),
                     "size": int32s(dev, rows, cols),
@@ -298,7 +315,9 @@ def bessel_sum(corr, d: float, k: np.ndarray) -> np.ndarray:
         np.ndarray: One float64 sum a wavenumber, on the host.
 
     Raises:
-        ValueError: If corr is not 2D or d is not > 0.
+        ValueError: If corr is not 2D or d is not > 0, or, on a device, corr
+            or its sums (wavenumbers times chunks of lags) have more than
+            LIMIT points.
     """
     if len(corr.shape) != 2 or min(corr.shape) < 1:
         raise ValueError(f"Bessel sums take one plane, not {corr.shape}")
@@ -334,6 +353,7 @@ def device_bessel_sum(
     rows, cols = shape
     if k.size == 0:
         return np.zeros(0, dtype=np.float64)
+    device_points(rows * cols, "the correlation")
     folded_shape = (
         max(rows // 2 + 1, rows - rows // 2),
         max(cols // 2 + 1, cols - cols // 2),
@@ -351,6 +371,7 @@ def device_bessel_sum(
     )
     lags = folded_shape[0] * folded_shape[1]
     chunks = -(-lags // LAGS_PER_THREAD)
+    device_points(k.size * chunks, "wavenumbers times chunks of lags")
     (partial,) = dev.launch(
         "bessel_one",
         header,

@@ -7,6 +7,7 @@ from scipy import fft
 from velocity_backends import SUM_TOLERANCE, host, library, on
 
 from PhaseUtils import velocity
+from PhaseUtils.kernels import velocity as flow
 
 PROFILE_SIZES = (4, 5, 64, 65)  # pixels, even and odd
 
@@ -50,6 +51,16 @@ SPECTRUM_TOLERANCE = 3e-4
 # relative to max E(k), the float32 sum of Metal's bessel_reduce (MLX): 6.1e-7
 # measured on 2026-12-12 on an M3 Max, same configuration; float64 elsewhere
 BESSEL_SUM_TOLERANCE = {"numpy": 0.0, "cupy": 0.0, "mlx": 1e-5}
+# pixels: the least lag whose square is past int32 (46340^2 < 2^31 - 1 < 46341^2)
+INT32_LAG = 46341
+# (rows, columns) of lazy MLX arrays past a device kernel's int32 indices
+# (kernels/velocity.py LIMIT = 2^31 - 1): a spectrum of 65536 x 32769 points a
+# plane; a correlation of 65536 x 32769 points; one of 32768 x 32768, folded to
+# 16385^2 lags in 262177 chunks of 1024, times 8192 wavenumbers
+SPECTRUM_PAST_INT32 = (65536, 65536)
+CORRELATION_PAST_INT32 = (65536, 32769)
+CHUNKED_CORRELATION = (32768, 32768)
+CHUNKED_WAVENUMBERS = 8192
 # midpoints of a uniform k grid up to 6 / w, the Gaussian spectrum's tail
 HANKEL_STEP = 0.05 / GAUSSIAN_WAIST  # rad/m
 HANKEL_K = (np.arange(120) + 0.5) * HANKEL_STEP
@@ -282,6 +293,33 @@ def test_bessel_reduce_of_a_delta(backend, n, d):
     expected = d**2 * k / (2 * np.pi)
     got = host(velocity.bessel_reduce(k, on(corr, backend), d))
     assert np.allclose(got, expected, rtol=SUM_TOLERANCE[backend])
+
+
+def test_bessel_reduce_past_an_int32_lag(backend):
+    # a delta at the zero lag of a 1 x (2 INT32_LAG + 1) correlation: the far
+    # lags' J0 must be finite for 0 J0 to vanish
+    corr = np.zeros((1, 2 * INT32_LAG + 1))
+    corr[0, INT32_LAG] = 1
+    k = WAVENUMBERS
+    expected = k / (2 * np.pi)
+    got = host(velocity.bessel_reduce(k, on(corr, backend), 1.0))
+    assert np.allclose(got, expected, rtol=SUM_TOLERANCE[backend])
+
+
+def test_device_kernels_refuse_int32_overflows():
+    # lazy MLX arrays: refused before anything is allocated
+    mx = pytest.importorskip("mlx.core")
+    rows, cols = SPECTRUM_PAST_INT32
+    spectrum = mx.zeros((2, rows, cols // 2 + 1), mx.complex64)
+    with pytest.raises(ValueError, match="a spectrum's plane"):
+        flow.longitudinal(spectrum, cols)
+    corr = mx.zeros(CORRELATION_PAST_INT32, mx.float32)
+    with pytest.raises(ValueError, match="the correlation"):
+        velocity.bessel_reduce(WAVENUMBERS, corr, 1.0)
+    corr = mx.zeros(CHUNKED_CORRELATION, mx.float32)
+    k = np.ones(CHUNKED_WAVENUMBERS)
+    with pytest.raises(ValueError, match="wavenumbers times chunks"):
+        velocity.bessel_reduce(k, corr, 1.0)
 
 
 @pytest.mark.parametrize("shape", CORRELATION_SHAPES)
