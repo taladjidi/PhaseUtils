@@ -102,6 +102,24 @@ def band(image: tuple, carrier: tuple, radius: float, decimated: bool) -> Band:
     return Band((ny, nx), (int(carrier[0]), int(carrier[1])), limit, out)
 
 
+def checked_grid(where: Band) -> Band:
+    """Return where, or raise if its field's grid is not on the image's pixels.
+
+    An n-point inverse DFT of the band samples the field at pixel i N / n of
+    an N-pixel axis: on the pixels only when n divides N. A decimated band
+    (n = N // 2) of an odd axis would stretch the grid by N / (N - 1).
+
+    Raises:
+        ValueError: If an axis of where.out does not divide the image's.
+    """
+    if any(cells == 0 or size % cells for size, cells in zip(where.image, where.out)):
+        raise ValueError(
+            f"a field grid {where.out} is not on the pixels of an image "
+            f"{where.image}: a decimated field needs even rows and columns"
+        )
+    return where
+
+
 def backend(A) -> tuple[Backend, ModuleType]:
     """Return A's backend and its kernels module."""
     found = backend_of(A)
@@ -429,8 +447,11 @@ def field(spectrum, where: Band, centre: bool):
 
     Returns:
         Any: The ``(..., *where.out)`` complex64 field.
+
+    Raises:
+        ValueError: If where's grid is not on the image's pixels (checked_grid).
     """
-    return band_field(demodulate(spectrum, where), centre)
+    return band_field(demodulate(spectrum, checked_grid(where)), centre)
 
 
 def band_field(band_spectrum, centre: bool):

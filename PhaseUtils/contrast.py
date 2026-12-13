@@ -551,6 +551,11 @@ def im_osc_fast_t(
         Any: Recovered field, complex64, shape (..., Ny // 2, Nx // 2), or
             (im_cont, field) if cont, where im_cont is the real low-pass part
             ``|E_ref|^2 + |E|^2`` on the same grid; arrays of im's backend.
+
+    Raises:
+        ValueError: If Ny or Nx is odd: the (Ny // 2, Nx // 2) inverse DFT
+            then samples pixels i Ny / (Ny // 2), not 2 i (im_osc_fast takes
+            any size).
     """
     image = tuple(im.shape[-2:])
     where = _decimated_band(image, radius, center)

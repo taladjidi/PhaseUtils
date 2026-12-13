@@ -6,6 +6,9 @@ driver's. Each slot holds the closed-form interferogram of test_contrast
 im_osc_fast_t's on the same frame, itself checked against the closed form.
 """
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 from conftest import BACKEND_OF, host, on_backend
@@ -23,6 +26,7 @@ from test_contrast import (
 
 from PhaseUtils import contrast
 from PhaseUtils.kernels import Backend
+from PhaseUtils.kernels import contrast as contrast_kernels
 from PhaseUtils.kernels.contrast import real_frame_cpu
 from PhaseUtils.live import Live, Ring, Stage
 from PhaseUtils.velocity import velocity
@@ -72,6 +76,20 @@ def test_ring_view_is_the_buffer():
     np.testing.assert_array_equal(view, buffer)
     buffer[1, 2, 3] = 7
     assert view[1, 2, 3] == 7
+
+
+def test_ring_view_keeps_the_owner_alive():
+    buffer = _ring_buffer()
+    expected = buffer.copy()
+    owner = weakref.ref(buffer)
+    view = Ring.of(buffer).view()
+    del buffer
+    gc.collect()
+    assert owner() is not None
+    np.testing.assert_array_equal(view, expected)
+    del view
+    gc.collect()
+    assert owner() is None
 
 
 def test_ring_rejects_other_buffers():
@@ -149,6 +167,11 @@ def test_live_rigid_shift_from_rest(backend):
         np.testing.assert_allclose(got[slot], host(k), rtol=1e-6)
     with pytest.raises(ValueError):
         _live(backend, buffer, rest=buffer[0, :, 1:])
+
+
+def test_live_rejects_odd_frames(backend):
+    with pytest.raises(ValueError, match="even rows and columns"):
+        _live(backend, _ring_buffer((SHAPE[0] + 1, SHAPE[1])))
 
 
 def test_live_divides_by_the_reference(backend):
@@ -286,6 +309,57 @@ def test_uploads_refuse_an_unprocessed_buffer(backend):
         live.load(2)
     finally:
         live.close()
+
+
+def _injected_failure(*args, **kwargs):
+    raise RuntimeError("injected failure")
+
+
+def _assert_live_field(out, buffer: np.ndarray, slot: int) -> None:
+    expected = contrast.im_osc_fast_t(
+        on_backend("cupy", buffer[slot]),
+        radius=SHAPE[0] // 4,
+        center=(SHAPE[0] // 4, SHAPE[1] // 4),
+    )
+    np.testing.assert_array_equal(host(out.field), host(expected))
+
+
+def test_uploads_release_a_buffer_whose_processing_failed(backend, monkeypatch):
+    if backend != "cupy":
+        pytest.skip("CUDA uploads only")
+    buffer = _ring_buffer()
+    live = _live(backend, buffer)
+    try:
+        first = live.load(0)
+        with monkeypatch.context() as patch:
+            patch.setattr(contrast_kernels, "real_frame", _injected_failure)
+            with pytest.raises(RuntimeError, match="injected failure"):
+                live.process(first)
+        live.load(1)
+        out = live.process(live.load(2))
+    finally:
+        live.close()
+    _assert_live_field(out, buffer, 2)
+
+
+def test_uploads_release_a_buffer_whose_copy_failed(backend, monkeypatch):
+    if backend != "cupy":
+        pytest.skip("CUDA uploads only")
+    buffer = _ring_buffer()
+    live = _live(backend, buffer)
+    assert live.uploads is not None
+    runtime = live.uploads.cp.cuda.runtime
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "memcpy2DAsync", _injected_failure)
+            with pytest.raises(RuntimeError, match="injected failure"):
+                live.load(0)
+        first = live.load(0)
+        live.load(1)
+        out = live.process(first)
+    finally:
+        live.close()
+    _assert_live_field(out, buffer, 0)
 
 
 def test_live_rejects_a_reference_of_the_wrong_shape():

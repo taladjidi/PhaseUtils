@@ -42,6 +42,8 @@ TOL_IM_OSC = 1e-5
 SHAPES_FAST = [(256, 256), (256, 384)]
 # sizes of 2 mod 4, whose band centre and decimated grid the gather fixed
 SHAPES_TWO_MOD_FOUR = [(258, 386)]
+# odd rows, odd columns: im_osc_fast_t rejects them, carrier_offset takes them
+SHAPES_ODD = [(257, 384), (256, 385)]
 # 12-bit camera counts of the interferogram's unit (|E_ref|^2 = 1)
 COUNTS = 1000.0
 # device field vs numpy's, over the numpy field's max: measured max 7.7e-7 (MLX)
@@ -197,6 +199,14 @@ def test_im_osc_fast_two_mod_four(backend, shape):
     np.testing.assert_allclose(np.abs(field), amplitude, atol=TOL_FAST)
 
 
+@pytest.mark.parametrize("shape", SHAPES_ODD)
+def test_im_osc_fast_t_rejects_odd_sizes(backend, shape):
+    # an odd axis's (N // 2)-point inverse DFT samples pixel i N / (N // 2), not 2 i
+    im = on_backend(backend, _interferogram(*shape))
+    with pytest.raises(ValueError, match="even rows and columns"):
+        contrast.im_osc_fast_t(im, center=(shape[0] // 4, shape[1] // 4))
+
+
 @pytest.mark.parametrize("shape", SHAPES_FAST)
 def test_phase_fast_both_modes(backend, shape):
     amplitude, phi = _signal(*shape)
@@ -266,7 +276,7 @@ def _tilted_beam(shape: tuple[int, int], bins: tuple[float, float]) -> np.ndarra
     return (np.abs(np.exp(-1j * carrier) + field) ** 2).astype(np.float32)
 
 
-@pytest.mark.parametrize("shape", SHAPES_FAST)
+@pytest.mark.parametrize("shape", SHAPES_FAST + SHAPES_ODD)
 def test_carrier_offset_of_tilted_beam(backend, shape):
     im = on_backend(backend, _tilted_beam(shape, TILT_BINS))
     carrier = (shape[0] // 4, shape[1] // 4)

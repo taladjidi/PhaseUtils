@@ -10,7 +10,6 @@ Velocity, vortex detection and classification are plain calls to
 velocity.velocity, vortices.detect_vortices and vortices.classify_vortices.
 """
 
-import ctypes
 import enum
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -55,7 +54,8 @@ class Ring:
         cols (int): Columns of a frame.
         slot_stride (int): Bytes from a slot to the next.
         row_stride (int): Bytes from a row to the next.
-        owner (Any): The object owning the memory, kept alive with the ring.
+        owner (Any): The object owning the memory, kept alive with the ring
+            and its views.
     """
 
     address: int
@@ -85,16 +85,21 @@ class Ring:
         last = (self.slots - 1) * self.slot_stride + (self.rows - 1) * self.row_stride
         return last + self.cols * PIXEL.itemsize
 
+    @property
+    def __array_interface__(self) -> dict:
+        """The ring's slots as a read-only numpy array interface (version 3)."""
+        return {
+            "version": 3,
+            "shape": (self.slots, self.rows, self.cols),
+            "typestr": PIXEL.str,
+            "data": (self.address, True),
+            "strides": (self.slot_stride, self.row_stride, PIXEL.itemsize),
+        }
+
     def view(self) -> np.ndarray:
-        """Return the ring as a (slots, rows, cols) numpy view, without a copy."""
-        first = ctypes.cast(self.address, ctypes.POINTER(ctypes.c_uint16))
-        flat = np.ctypeslib.as_array(first, shape=(self.nbytes // PIXEL.itemsize,))
-        return np.lib.stride_tricks.as_strided(
-            flat,
-            (self.slots, self.rows, self.cols),
-            (self.slot_stride, self.row_stride, PIXEL.itemsize),
-            writeable=False,
-        )
+        """Return the ring as a read-only (slots, rows, cols) numpy view,
+        without a copy; its base is the ring, which keeps owner alive."""
+        return np.asarray(self)
 
 
 class Frame(NamedTuple):
@@ -179,12 +184,18 @@ class Live:
             smoothing (float): detect_vortices' smoothing, in the unit of pitch
                 (m for pitch in m).
             floor (float): detect_vortices' floor.
+
+        Raises:
+            ValueError: If the ring's rows or columns are odd
+                (kernels.checked_grid), or reference or rest is not a frame.
         """
         self.ring = ring
         self.backend = backend
         self.dev = kernels_of(backend)
         self.frames = ring.view()
-        self.band = kernels.band((ring.rows, ring.cols), center, radius, decimated=True)
+        self.band = kernels.checked_grid(
+            kernels.band((ring.rows, ring.cols), center, radius, decimated=True)
+        )
         self.pitch = pitch
         self.smoothing = smoothing
         self.floor = floor
@@ -246,11 +257,14 @@ class Live:
 
     def compute(self, frame, stage: Stage, wavevector: bool) -> Frame:
         """Return frame's results up to stage, possibly not yet evaluated."""
-        if self.uploads is not None:
-            self.uploads.wait(frame)
-        real = kernels.real_frame(frame, self.inverse)
-        if self.uploads is not None:
-            self.uploads.consumed(frame)
+        try:
+            if self.uploads is not None:
+                self.uploads.wait(frame)
+            real = kernels.real_frame(frame, self.inverse)
+        finally:
+            # release the upload buffer even if reading it failed
+            if self.uploads is not None:
+                self.uploads.consumed(frame)
         if stage < Stage.FIELD:
             return Frame()
         band_spectrum = kernels.demodulate(kernels.rfft2(real), self.band)
@@ -323,8 +337,6 @@ class Uploads:
                     f"upload buffer {i} holds a frame not processed yet: "
                     "process the previously loaded frame first"
                 )
-            self.pending[i] = True
-            self.next = (i + 1) % UPLOAD_BUFFERS
             self.stream.wait_event(self.read[i])
             row_bytes = self.ring.cols * PIXEL.itemsize
             self.cp.cuda.runtime.memcpy2DAsync(
@@ -338,6 +350,9 @@ class Uploads:
                 self.stream.ptr,
             )
             self.loaded[i].record(self.stream)
+            # only a queued upload holds the buffer: a failed one leaves it free
+            self.pending[i] = True
+            self.next = (i + 1) % UPLOAD_BUFFERS
             return self.buffers[i]
 
     def index(self, frame) -> int | None:
