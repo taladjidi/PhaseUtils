@@ -53,6 +53,7 @@ docs = [
     "sphinx-copybutton",
     "sphinx-gallery",
     "matplotlib",
+    "scikit-image",
 ]
 
 # scikit-build-core runs CMake on native/ and installs its libraries to
