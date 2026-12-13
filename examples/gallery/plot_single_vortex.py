@@ -31,17 +31,19 @@ SMOOTHING = 3 * HEALING
 # exact: the CPU backend put it 0.007 um off.
 EXACT = 1e-6
 CORED = 0.02
+# A grid's centre is at half its size.
+HALF = 2
 
 
 def grid(shape: tuple[int, int], dx: float) -> tuple[np.ndarray, np.ndarray]:
     """Return the coordinates (x, y) in um, x along the columns, 0 at the centre."""
     y, x = np.indices(shape, dtype=np.float64)
-    return (x - shape[1] // 2) * dx, (y - shape[0] // 2) * dx
+    return (x - shape[1] // HALF) * dx, (y - shape[0] // HALF) * dx
 
 
 def origin(shape: tuple[int, int], dx: float) -> tuple[float, float]:
     """Return (x, y) of the point (row 0, column 0), as grid places it."""
-    return (-(shape[1] // 2) * dx, -(shape[0] // 2) * dx)
+    return (-(shape[1] // HALF) * dx, -(shape[0] // HALF) * dx)
 
 
 def linear_vortex(x: np.ndarray, y: np.ndarray, charge: int) -> np.ndarray:

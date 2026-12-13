@@ -8,8 +8,11 @@ after Fig. 1. Gallery: {doc}`/auto_examples/plot_vortex_clusters`.
 
 ## Rule 1: dipoles
 
-> Opposite-sign vortices that are mutual nearest-neighbors constitute a dipole.
+> Opposite-sign vortices that are mutual nearest-neighbors constitute a
+> dipole and are removed from the algorithm's consideration.
 
+As the paper states, "Rule 1 (2) is applied recursively to all vortices still
+under consideration until no more vortices can be added to dipoles (clusters)".
 Each dipole leaves, and the rule is applied again to the vortices left, round
 after round until one finds no pair
 ({src}`classify.cpp L333-L364 <native/cpu/classify.cpp#L333-L364>`). In the
@@ -24,7 +27,11 @@ index order, the lowest first, each vortex once.
 > Same-sign vortices that are closer to each other than either is to an
 > opposite-sign vortex are placed in the same cluster.
 
-On the vortices in no dipole, $i$ and $j$ of the same sign are linked when
+The paper applies rule 2 recursively, and clusters are not removed from
+consideration: a cluster is the transitive closure of the links. The code
+takes that closure as the connected components of the links, in one
+union-find, on the vortices in no dipole: $i$ and $j$ of the same sign are
+linked when
 
 $$
 d_{ij}^2 < \min_{s_l \ne s_i} d_{il}^2

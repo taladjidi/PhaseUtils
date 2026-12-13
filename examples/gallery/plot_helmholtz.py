@@ -42,6 +42,10 @@ PARSEVAL_TOLERANCE = 1e-6
 # flow 1/r has zero divergence, so its compressible energy vanishes; the
 # density-weighted core leaves a small residue, measured 3.08e-3.
 COMP_FRACTION_TOLERANCE = 1e-2
+# Rad per turn.
+TAU = 2 * np.pi
+# A grid's centre is at half its size.
+HALF = 2
 
 
 def grid(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -52,12 +56,12 @@ def grid(n: int) -> tuple[np.ndarray, np.ndarray]:
 
 def wavenumber(waves: int) -> float:
     """Return the wavenumber, rad/px, of `waves` periods across the grid."""
-    return 2 * np.pi * waves / N
+    return TAU * waves / N
 
 
 def vortex(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Return a Gaussian beam with a +1 tanh-cored vortex near its centre."""
-    dx, dy = x - N / 2 - VORTEX[0], y - N / 2 - VORTEX[1]
+    dx, dy = x - N / HALF - VORTEX[0], y - N / HALF - VORTEX[1]
     r = np.hypot(dx, dy)
     beam = np.exp(-(r**2) / WAIST**2) * np.tanh(r / HEALING)
     return (beam * np.exp(1j * np.arctan2(dy, dx))).astype(np.complex64)

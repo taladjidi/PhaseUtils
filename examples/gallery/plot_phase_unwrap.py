@@ -42,8 +42,9 @@ BRIGHT = 0.1
 # Tolerances; the value measured on the CPU backend is given with each.
 # Recovered phase minus the true one, rad: 5.6e-3.
 PHASE_TOLERANCE = 2e-2
-# Fitted centre, px: 4.3e-14 (the fit is exact on a noise-free Gaussian).
-CENTRE_TOLERANCE = 5e-13
+# Fitted centre, px: 4.3e-14 measured on the CPU (the fit is exact on a
+# noise-free Gaussian); the tolerance is 4 times that, rounded up.
+CENTRE_TOLERANCE = 2e-13
 # Fitted waist, px: 3.5e-6.
 WAIST_TOLERANCE = 2e-5
 # Visibility 2ab / (a^2 + b^2) of a uniform beam: 0 (exact in float32 here).
@@ -57,6 +58,8 @@ FAST_TOLERANCE = 2e-2
 # Reference intensity below and above the default floor times its maximum.
 DARK = 1e-4
 LIT = 4.0
+# Rad per turn.
+TAU = 2 * np.pi
 
 
 def grid(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
@@ -75,8 +78,8 @@ def interferogram(
     amplitude: np.ndarray, phi: np.ndarray, x: np.ndarray, y: np.ndarray
 ) -> np.ndarray:
     """Return |a exp(-i k_c.r) + E|^2 as float32, the carrier on the bin CARRIER."""
-    kx = 2 * np.pi * CARRIER[1] / SHAPE[1]
-    ky = 2 * np.pi * CARRIER[0] / SHAPE[0]
+    kx = TAU * CARRIER[1] / SHAPE[1]
+    ky = TAU * CARRIER[0] / SHAPE[0]
     reference = REFERENCE * np.exp(-1j * (kx * x + ky * y))
     return (np.abs(reference + amplitude * np.exp(1j * phi)) ** 2).astype(np.float32)
 

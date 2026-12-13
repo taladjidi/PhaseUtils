@@ -6,13 +6,13 @@
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add git+https://github.com/taladjidi/PhaseUtils@feat/native-build
+uv add git+https://github.com/taladjidi/PhaseUtils@main
 ```
 
 Optional extras: `plot` (matplotlib), `contrast` (scikit-image) and `slm` (opencv-python, screeninfo). For example:
 
 ```bash
-uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/taladjidi/PhaseUtils@feat/native-build"
+uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/taladjidi/PhaseUtils@main"
 ```
 
 ## Dependencies
@@ -100,7 +100,7 @@ It runs where the field is: C++ (`native/cpu`, built by `uv sync`) for numpy, CU
 Once we have detected vortices, one interesting observable to compute is how they cluster. For this the rules followed are :
 - A pair of vortices of opposite sign that are mutual nearest neighbors are considered as a dipole
 - Any pair of same sign vortices that are closer to each other than either is to an opposite sign vortices are put in the same cluster 
-(see [this paper](https://journals.aps.org/prl/abstract/10.1103/PhysRevLett.112.145301) for more details).
+(see [this paper](https://doi.org/10.1103/PhysRevLett.110.104501) for more details).
 
 `classify_vortices(positions, charges)` applies the first rule: the opposite-sign mutual nearest neighbours leave as dipoles, and this is repeated until no dipole is left; ties go to the lowest indices.\
 Then two same-sign vortices of the rest are linked when they are closer to each other than either is to an opposite-sign vortex, and the clusters are the connected sets of these links.\

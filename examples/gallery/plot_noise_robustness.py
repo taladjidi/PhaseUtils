@@ -48,7 +48,6 @@ import numpy as np
 from noisy_camera import (
     ADC_RANGE,
     FLOOR,
-    HALF,
     LAB_FILL,
     SMOOTHING_XI,
     camera,
@@ -87,6 +86,8 @@ CAMERAS = (("shot noise only", None), ("12 bit", 12), ("8 bit", 8))
 # Mean electrons at the brightest pixel of the clean interferogram, as a
 # fraction of ADC_RANGE (the exposure).
 FILLS = (1.0, 0.3, 0.1, 0.03, 0.01, 3e-3, 1e-3)
+# The window's centre is at half the frame's size.
+HALF = 2
 # Flat-frame check tolerance, in standard errors of the variance estimate.
 FLAT_SIGMAS = 5
 
@@ -103,7 +104,7 @@ fine = upsample(field)
 clean, peak = interferogram(fine)
 recon = im_osc_fast_t(clean.astype(np.float32))
 agreement = overlap(field, recon)
-count, precision, recall = score(clean, 0, smoothing, truth, xi)
+count, precision, recall = score(clean, 0, (smoothing, FLOOR), truth, xi)
 print(f"truth: {len(truth[1])} vortices; healing length {xi:.2f} px")
 print(f"noise-free overlap |<field, recon>| / norms: {agreement:.5f}")
 print(f"noise-free: found {count}, precision {precision:.4f}, recall {recall:.4f}")
@@ -126,7 +127,7 @@ for photons in PHOTONS:
     frame = rng.poisson(clean * (photons / peak))
     frames[photons] = frame
     for r in radii:
-        row = score(frame, r, smoothing, truth, xi)
+        row = score(frame, r, (smoothing, FLOOR), truth, xi)
         results[r].append(row)
         print(f"{photons:8.0f} {r:6d} {row[0]:6d} {row[1]:9.2f} {row[2]:7.2f}")
 
@@ -152,7 +153,7 @@ for photons, value in zip(PHOTONS, chance):
 masks = ((smoothing, FLOOR), (1.0, 0.0), (1.0, FLOOR))
 print(f"{'smoothing':>9} {'floor':>5} {'found':>6} {'precision':>9} {'recall':>7}")
 for smooth, floor in masks:
-    row = score(frames[MAP_PHOTONS], base, smooth, truth, xi, floor)
+    row = score(frames[MAP_PHOTONS], base, (smooth, floor), truth, xi)
     print(f"{smooth:9.2f} {floor:5.1f} {row[0]:6d} {row[1]:9.2f} {row[2]:7.2f}")
 
 # %%
@@ -223,7 +224,7 @@ for fill in FILLS:
     for label, bits in CAMERAS:
         frame = camera(clean * scale, bits, rng)
         for r in radii:
-            row = score(frame, r, smoothing, truth, xi)
+            row = score(frame, r, (smoothing, FLOOR), truth, xi)
             camera_results[label, r].append(row)
             print(
                 f"{fill:6.3g} {scale * peak:8.1f} {label:>16} {r:6d} {row[0]:6d} "

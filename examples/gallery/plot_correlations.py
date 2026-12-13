@@ -30,18 +30,24 @@ N = 128
 D = 1.0
 # 1/e radius of the correlated Gaussian, px.
 WIDTH = 8.0
-# Tolerance on C(r) / C(0) along the zero-lag row: measured on the CPU
-# backend: 9.9e-8 (float32 FFT).
-CORRELATION_TOLERANCE = 2e-7
+# Tolerance on C(r) / C(0) along the zero-lag row: 4 times the 9.9e-8 measured
+# (float32 FFT; these functions have no Metal path, so CPU only).
+CORRELATION_TOLERANCE = 4e-7
+# Tolerance on C(0) over the closed form pi WIDTH^2 / 2, relative: 4 times the
+# 6.0e-8 measured (float32 FFT, CPU).
+PEAK_TOLERANCE = 3e-7
 # Integer shift (x, y) of the second field, px.
 SHIFT = (5, -3)
 # Tolerance on the mean of az_avg(r) - ring index, px: the bin is the rounded
-# distance, so the bound is 0.5; measured on the CPU backend: 0.49
+# distance, so the largest error is bounded by 0.5 (measured 0.49, a bound and
+# not a tolerance), and the mean error, measured 0.042, by 4 times that.
 RING_TOLERANCE = 0.5
+RING_MEAN_TOLERANCE = 0.2
 # Lattice of vortices: points per side and spacing, px.
 LATTICE = 8
 SPACING = 10.0
-# Tolerance on the az_sum total, relative: float64 sums, measured 0.0.
+# Tolerance on the az_sum total, relative: float64 sums, measured 0.0 (4 times
+# 0 is no tolerance, so 1e-12, about 4500 float64 epsilons, is kept).
 SUM_TOLERANCE = 1e-12
 # Tolerance on C_k of the checkerboard, fraction: the count is exact.
 CK_TOLERANCE = 1e-12
@@ -53,6 +59,12 @@ OBSTACLE_RADIUS = 6.0
 # Relative tolerance on the drag force: the by-parts sum is exact for the ramp;
 # measured on the CPU backend: 0.0 (float64 rounding).
 DRAG_TOLERANCE = 1e-10
+# Modulus of the checkerboard's two sublattices.
+SUBLATTICES = 2
+# Columns of the vortex array: x, y and charge.
+VORTEX_COLUMNS = 3
+# Nearest neighbours of a site along one axis, away from the edges.
+AXIS_DEGREE = 2
 
 
 def gaussian(shape: tuple[int, int], center: tuple[float, float], w: float):
@@ -64,13 +76,15 @@ def gaussian(shape: tuple[int, int], center: tuple[float, float], w: float):
 def checkerboard(n: int, spacing: float) -> np.ndarray:
     """Return the (n * n, 3) vortices (x, y, charge) of a square lattice."""
     j, i = np.meshgrid(np.arange(n), np.arange(n))
-    charge = np.where((i + j) % 2 == 0, 1.0, -1.0)
-    return np.stack([j * spacing, i * spacing, charge], axis=-1).reshape(-1, 3)
+    charge = np.where((i + j) % SUBLATTICES == 0, 1.0, -1.0)
+    return np.stack([j * spacing, i * spacing, charge], axis=-1).reshape(
+        -1, VORTEX_COLUMNS
+    )
 
 
 def lattice_degree(n: int) -> np.ndarray:
     """Return the number of nearest neighbours (at one spacing) of each site."""
-    per_axis = np.minimum(np.minimum(np.arange(n), np.arange(n)[::-1]) + 1, 2)
+    per_axis = np.minimum(np.minimum(np.arange(n), np.arange(n)[::-1]) + 1, AXIS_DEGREE)
     return np.add.outer(per_axis, per_axis)
 
 
@@ -88,7 +102,9 @@ row = corr[N - 1] / corr[N - 1, N - 1]
 lag = np.arange(-(N - 1), N) * D
 closed = np.exp(-(lag**2) / (2 * WIDTH**2))
 error = np.abs(row - closed).max()
-print(f"C(0) = {corr[N - 1, N - 1]:.4f}, closed form {np.pi * WIDTH**2 / 2:.4f}")
+peak_closed = np.pi * WIDTH**2 / 2
+print(f"C(0) = {corr[N - 1, N - 1]:.4f}, closed form {peak_closed:.4f}")
+assert abs(corr[N - 1, N - 1] / peak_closed - 1) < PEAK_TOLERANCE
 print(f"auto-correlation: largest error of C / C(0) {error:.1e}")
 assert error < CORRELATION_TOLERANCE
 
@@ -117,6 +133,7 @@ rings = np.arange(len(profile))
 ring_error = np.abs(profile - rings).max()
 print(f"az_avg of r: largest |mean - ring| {ring_error:.2f} px")
 assert ring_error <= RING_TOLERANCE
+assert np.abs(profile - rings).mean() < RING_MEAN_TOLERANCE
 total = az_sum(g, (N // 2, N // 2)).sum()
 print(f"az_sum total {total:.6f}, image sum {g.sum():.6f}")
 assert abs(total - g.sum()) < SUM_TOLERANCE * g.sum()

@@ -37,7 +37,7 @@ store.
 The band is the open disk of radius $R$ bins about the carrier, moved to
 frequency 0 and scaled
 ({src}`contrast.cpp L82-L103 <native/cpu/contrast.cpp#L82-L103>`,
-{src}`L189-L190 <native/cpu/contrast.cpp#L189-L190>`;
+{src}`L190-L191 <native/cpu/contrast.cpp#L190-L191>`;
 the limit {src}`kernels/contrast.py L90 <PhaseUtils/kernels/contrast.py#L90>`):
 
 $$

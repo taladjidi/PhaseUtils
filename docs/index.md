@@ -16,12 +16,12 @@ With [uv](https://docs.astral.sh/uv/) (needs a C++20 compiler and CMake, which
 build the native library):
 
 ```bash
-uv add git+https://github.com/taladjidi/PhaseUtils@feat/native-build
+uv add git+https://github.com/taladjidi/PhaseUtils@main
 ```
 
 Extras: `cuda` (cupy), `metal` (MLX), `plot` (matplotlib), `contrast`
 (scikit-image) and `slm` (opencv-python, screeninfo), for example
-`uv add "PhaseUtils[metal,plot] @ git+https://github.com/taladjidi/PhaseUtils@feat/native-build"`.
+`uv add "PhaseUtils[metal,plot] @ git+https://github.com/taladjidi/PhaseUtils@main"`.
 
 ## Example
 

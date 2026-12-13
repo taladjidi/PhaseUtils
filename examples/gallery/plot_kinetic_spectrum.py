@@ -33,6 +33,10 @@ K = np.linspace(0, np.pi / D, 400)
 # one within 1.7e-5 of its peak (float32 velocities).
 ENERGY_TOLERANCE = 2e-3
 SPLIT_TOLERANCE = 5e-5
+# A grid's centre is at half its size.
+HALF = 2
+# Kinetic energy is one half of |u|^2 summed over the grid, dimensionless.
+KINETIC_FACTOR = 0.5
 
 
 def grid(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -43,7 +47,7 @@ def grid(n: int) -> tuple[np.ndarray, np.ndarray]:
 
 def vortex(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Return a Gaussian beam with a +1 tanh-cored vortex near its centre."""
-    dx, dy = x - N / 2 - VORTEX[0], y - N / 2 - VORTEX[1]
+    dx, dy = x - N / HALF - VORTEX[0], y - N / HALF - VORTEX[1]
     r = np.hypot(dx, dy)
     beam = np.exp(-(r**2) / WAIST**2) * np.tanh(r / HEALING)
     return (beam * np.exp(1j * np.arctan2(dy, dx))).astype(np.complex64)
@@ -52,7 +56,7 @@ def vortex(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 def kinetic_energy(field: np.ndarray, d: float) -> float:
     """Return (1/2) sum |u|^2 d^2, u = |field| grad(phase), in float64."""
     u = np.abs(field) * velocity(field, dx=d).astype(np.float64)
-    return 0.5 * float((u**2).sum()) * d**2
+    return KINETIC_FACTOR * float((u**2).sum()) * d**2
 
 
 # %%

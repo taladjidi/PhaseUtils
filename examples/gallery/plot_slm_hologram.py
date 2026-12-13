@@ -47,12 +47,16 @@ AMP_CUT = 0.1
 # Tolerance on the relative L2 error of the fitted first order: measured on the
 # CPU backend: 1.7e-2.
 FIELD_TOLERANCE = 5e-2
+# Rad per turn.
+TAU = 2 * np.pi
+# A grid's centre is at half its size.
+HALF = 2
 
 
 def centred_grid(size: int) -> tuple[np.ndarray, np.ndarray]:
     """Return the coordinates (x, y) in px about the centre, x along columns."""
     y, x = np.indices((size, size), dtype=np.float64)
-    return x - size / 2, y - size / 2
+    return x - size / HALF, y - size / HALF
 
 
 def disk(centre_bin: int) -> np.ndarray:
@@ -63,7 +67,7 @@ def disk(centre_bin: int) -> np.ndarray:
 
 def first_order(mask: np.ndarray) -> np.ndarray:
     """Return the field of the +1 order of the phase mask exp(2i pi mask / 255)."""
-    spectrum = np.fft.fft2(np.exp(2j * np.pi * mask / CAL_VALUE))
+    spectrum = np.fft.fft2(np.exp(1j * TAU * mask / CAL_VALUE))
     # exp(+2i pi j / PITCH_ORDER) in the mask sits at the column bin +ORDER_BIN.
     return np.fft.ifft2(np.roll(spectrum * disk(ORDER_BIN), -ORDER_BIN, axis=1))
 

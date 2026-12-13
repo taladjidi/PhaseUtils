@@ -22,6 +22,7 @@ import numpy as np
 from noisy_camera import (
     ADC_RANGE,
     DATA,
+    FLOOR,
     SMOOTHING_XI,
     UPSAMPLE,
     camera,
@@ -47,8 +48,15 @@ MASK_FILL = 0.01
 SEEDS = 3
 # ADC depth of the camera model, bits (Mono12).
 BITS = 12
-# Columns of the (found, precision, recall) triplets.
+# Columns of the (found, precision, recall) triplets, and their number.
 FOUND, PRECISION, RECALL = 0, 1, 2
+METRICS = 3
+# Rad per turn.
+TAU = 2 * np.pi
+# F1 is the harmonic mean of two values: 2 a b / (a + b).
+HARMONIC = 2
+# Added to the denominator of F1 against 0 / 0, dimensionless.
+F1_GUARD = 1e-12
 
 
 def wavenumber_xi(radius: int, shape: tuple[int, int]) -> float:
@@ -59,31 +67,34 @@ def wavenumber_xi(radius: int, shape: tuple[int, int]) -> float:
     """
     data = np.load(DATA)
     step = float(data["dx"]) / UPSAMPLE
-    return 2 * np.pi * radius / (shape[0] * step) * float(data["xi_out"])
+    return TAU * radius / (shape[0] * step) * float(data["xi_out"])
+
+
+def expose(clean: np.ndarray, fill: float) -> np.ndarray:
+    """Return the field's intensity scaled so that its brightest pixel is at fill of the range."""
+    return clean * (fill * ADC_RANGE / clean.max())
 
 
 def draw_scores(
-    clean: np.ndarray,
-    fill: float,
+    electrons: np.ndarray,
     radii: list[int],
-    smoothing: float,
-    floor: float,
+    *,
+    mask: tuple[float, float],
     truth: tuple[np.ndarray, np.ndarray],
     xi: float,
 ) -> np.ndarray:
-    """Return the median (found, precision, recall) per radius over SEEDS draws."""
-    scale = fill * ADC_RANGE / clean.max()
-    draws = np.empty((SEEDS, len(radii), 3))
+    """Return the median (found, precision, recall) per radius over SEEDS draws of a mean electron image."""
+    draws = np.empty((SEEDS, len(radii), METRICS))
     for seed in range(SEEDS):
-        frame = camera(clean * scale, BITS, np.random.default_rng(seed))
+        frame = camera(electrons, BITS, np.random.default_rng(seed))
         for i, r in enumerate(radii):
-            draws[seed, i] = score(frame, r, smoothing, truth, xi, floor)
+            draws[seed, i] = score(frame, r, mask, truth, xi)
     return np.median(draws, axis=0)
 
 
 def f1(precision: float, recall: float) -> float:
     """Return the harmonic mean of precision and recall."""
-    return 2 * precision * recall / max(precision + recall, 1e-12)
+    return HARMONIC * precision * recall / max(precision + recall, F1_GUARD)
 
 
 def plateau_pick(radii: list[int], found: np.ndarray) -> int:
@@ -139,7 +150,10 @@ print(f"default k_c * xi = {wavenumber_xi(base, fine.shape):.2f}")
 # with the radius as soon as the noise matters: at the default radius it is
 # 0.98 at full exposure and 0.13 at 0.003 of the range, where the found count
 # is nearly eight times the truth.
-sweep = {f: draw_scores(clean, f, radii, smoothing, 0.1, truth, xi) for f in FILLS}
+sweep = {
+    f: draw_scores(expose(clean, f), radii, mask=(smoothing, FLOOR), truth=truth, xi=xi)
+    for f in FILLS
+}
 print(
     f"{'fill':>6} {'e-/px':>8} {'radius':>6} {'k_c xi':>7} {'found':>6} "
     f"{'precision':>9} {'recall':>7}"
@@ -195,7 +209,9 @@ for fill, med in sweep.items():
 masks = [(s, fl) for s in MASK_SMOOTHINGS for fl in MASK_FLOORS]
 print(f"{'smoothing':>9} {'floor':>6} {'found':>6} {'precision':>9} {'recall':>7}")
 for s, fl in masks:
-    row = draw_scores(clean, MASK_FILL, [base], s * xi, fl, truth, xi)[0]
+    row = draw_scores(
+        expose(clean, MASK_FILL), [base], mask=(s * xi, fl), truth=truth, xi=xi
+    )[0]
     print(
         f"{s:7g} xi {fl:6g} {row[FOUND]:6.0f} {row[PRECISION]:9.2f} {row[RECALL]:7.2f}"
     )

@@ -56,6 +56,15 @@ DITHER_TOLERANCE = 1e-3
 # A grey level halfway between two integers: plain rounding moves its mean by
 # 0.5, error diffusion keeps it (measured on the CPU backend: 0.0 on SHAPE).
 HALF_GREY = 127.5
+# Rad per turn.
+TAU = 2 * np.pi
+# The image's mean level and the amplitudes of its ramp and of its wave, as
+# fractions of the full scale.
+MEAN_LEVEL = 0.5
+RAMP_AMPLITUDE = 0.25
+WAVE_AMPLITUDE = 0.25
+# The 8-bit full scale, DN.
+FULL_LEVEL = 255
 
 
 def wrap(phase: np.ndarray) -> np.ndarray:
@@ -66,8 +75,12 @@ def wrap(phase: np.ndarray) -> np.ndarray:
 def smooth_image(shape: tuple[int, int]) -> np.ndarray:
     """Return a smooth float32 ramp-and-wave image in [0, 255]."""
     y, x = np.indices(shape, dtype=np.float64)
-    image = 0.5 + 0.25 * x / shape[1] + 0.25 * np.sin(2 * np.pi * y / shape[0])
-    return (255 * image).astype(np.float32)
+    image = (
+        MEAN_LEVEL
+        + RAMP_AMPLITUDE * x / shape[1]
+        + WAVE_AMPLITUDE * np.sin(TAU * y / shape[0])
+    )
+    return (FULL_LEVEL * image).astype(np.float32)
 
 
 # %%

@@ -14,6 +14,7 @@ are read back from every slot.
 import matplotlib.pyplot as plt
 import numpy as np
 
+from PhaseUtils import contrast
 from PhaseUtils.kernels import Backend
 from PhaseUtils.live import Live, Ring, Stage
 
@@ -25,8 +26,7 @@ SLOTS = 4
 PITCH = 3.45
 # The carrier's bin (row, column) in the rfft2 spectrum and the band's radius,
 # bins: im_osc_fast_t's defaults for this shape (PhaseUtils/contrast.py).
-CARRIER = (SHAPE[0] // 4, (SHAPE[1] // 2 + 1) // 2)
-RADIUS = min(SHAPE[0], SHAPE[1] // 2 + 1) // 2
+CARRIER, RADIUS = contrast.default_band(SHAPE)
 # The probe's peak amplitude relative to the reference's: weak, so that the
 # spectrum of the probe's own intensity, centred on bin 0 and as wide as the
 # vortex core's inverse, leaks little into the band.
@@ -50,17 +50,21 @@ FULL_SCALE = 65535
 WAVEVECTOR_RTOL = 1e-2
 WAVEVECTOR_ATOL = 5e-5
 POSITION_TOLERANCE = 0.2 * PITCH
+# Rad per turn.
+TAU = 2 * np.pi
+# A grid's centre is at half its size.
+HALF = 2
 
 
 def grid(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Return the pixel coordinates (x, y), x along the columns, from the centre."""
     y, x = np.indices(shape, dtype=np.float64)
-    return x - shape[1] // 2, y - shape[0] // 2
+    return x - shape[1] // HALF, y - shape[0] // HALF
 
 
 def tilt(slot: int) -> np.ndarray:
     """Return the probe's tilt (kx, ky) in slot `slot`, rad/px."""
-    return np.array([2 * np.pi * slot * TILT_STEP / SHAPE[1], 0.0])
+    return np.array([TAU * slot * TILT_STEP / SHAPE[1], 0.0])
 
 
 def vortex_at(slot: int) -> np.ndarray:
@@ -79,8 +83,8 @@ def probe(x: np.ndarray, y: np.ndarray, slot: int) -> np.ndarray:
 
 def frame(x: np.ndarray, y: np.ndarray, slot: int) -> np.ndarray:
     """Return slot's interferogram with a unit reference on the carrier, uint16."""
-    kx = 2 * np.pi * CARRIER[1] / SHAPE[1]
-    ky = 2 * np.pi * CARRIER[0] / SHAPE[0]
+    kx = TAU * CARRIER[1] / SHAPE[1]
+    ky = TAU * CARRIER[0] / SHAPE[0]
     intensity = np.abs(np.exp(-1j * (kx * x + ky * y)) + probe(x, y, slot)) ** 2
     return np.round(intensity / intensity.max() * FULL_SCALE).astype(np.uint16)
 

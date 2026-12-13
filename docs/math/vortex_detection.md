@@ -88,7 +88,7 @@ $$
 
 Write $z = P(u) + v\,Q(u)$ with $P = z_0 + B u$ and $Q = C + D u$. For a real
 $v$, $z = 0$ needs $P$ and $Q$ parallel,
-$\operatorname{Im}(P^* Q) = P_r Q_i - P_i Q_r = 0$, a quadratic in $u$
+$\operatorname{Im}(P Q^*) = P_i Q_r - P_r Q_i = 0$, a quadratic in $u$
 ({src}`vortices.cpp L204-L232 <native/cpu/vortices.cpp#L204-L232>`):
 
 $$

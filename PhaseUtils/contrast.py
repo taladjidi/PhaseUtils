@@ -507,13 +507,19 @@ def im_osc_fast(
     return field
 
 
+def default_band(image: tuple[int, int]) -> tuple[tuple[int, int], int]:
+    """im_osc_fast_t's default carrier (row, column) in rfft2 bins and default filter radius in bins."""
+    rows, cols = image[0], image[1] // 2 + 1
+    return (rows // 4, cols // 2), min(rows, cols) // 2
+
+
 def _decimated_band(image: tuple, radius: int, center: tuple | None) -> kernels.Band:
     """im_osc_fast_t's band: its defaults filled in."""
-    rows, cols = image[0], image[1] // 2 + 1
+    default_center, default_radius = default_band(image)
     if radius == 0:
-        radius = min(rows, cols) // 2
+        radius = default_radius
     if center is None:
-        center = (rows // 4, cols // 2)
+        center = default_center
     return kernels.band(image, center, radius, decimated=True)
 
 

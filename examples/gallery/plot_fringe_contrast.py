@@ -31,25 +31,31 @@ BRIGHT = 0.1
 # and 4.9e-7 on the Gaussian probe (float32, whose epsilon is 1.2e-7).
 UNIFORM_TOLERANCE = 1e-6
 GAUSSIAN_TOLERANCE = 5e-6
+# Rad per turn.
+TAU = 2 * np.pi
+# A grid's centre is at half its size.
+HALF = 2
+# The cross term of |a + b|^2 is twice the product of the amplitudes.
+CROSS_TERM = 2
 
 
 def grid(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Return the pixel coordinates (x, y), x along the columns, from the centre."""
     y, x = np.indices(shape, dtype=np.float64)
-    return x - shape[1] // 2, y - shape[0] // 2
+    return x - shape[1] // HALF, y - shape[0] // HALF
 
 
 def interferogram(probe: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Return |a exp(-i k_c.r) + E|^2, the carrier k_c on the bin CARRIER."""
-    kx = 2 * np.pi * CARRIER[1] / SHAPE[1]
-    ky = 2 * np.pi * CARRIER[0] / SHAPE[0]
+    kx = TAU * CARRIER[1] / SHAPE[1]
+    ky = TAU * CARRIER[0] / SHAPE[0]
     reference = REFERENCE * np.exp(-1j * (kx * x + ky * y))
     return (np.abs(reference + probe) ** 2).astype(np.float32)
 
 
 def visibility(a, b):
     """Return the visibility 2 a b / (a^2 + b^2) of two beams' fringes."""
-    return 2 * a * b / (a**2 + b**2)
+    return CROSS_TERM * a * b / (a**2 + b**2)
 
 
 # %%

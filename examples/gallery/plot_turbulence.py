@@ -60,6 +60,8 @@ SLOPE_BAND = (2, 10)
 MM = 1e-3
 MARKER = 12
 CHARGE_COLORS = {1: "tab:red", -1: "tab:blue"}
+# A pixel's edge is half a step from its centre.
+HALF = 2
 
 
 def load() -> dict:
@@ -79,11 +81,11 @@ def match_distance(found: np.ndarray, charges: np.ndarray, ref: dict) -> float:
     return worst
 
 
-def class_counts(clusters) -> dict:
+def class_counts(dipoles, offsets) -> dict:
     """Return the number of dipoles, clusters of 2 or more, and free vortices."""
-    sizes = np.diff(clusters.offsets)
+    sizes = np.diff(offsets)
     return {
-        "dipoles": len(clusters.dipoles),
+        "dipoles": len(dipoles),
         "clusters": int((sizes > 1).sum()),
         "free": int((sizes == 1).sum()),
     }
@@ -91,7 +93,7 @@ def class_counts(clusters) -> dict:
 
 def extent_mm(n: int, d: float, origin: float) -> list:
     """Return imshow's extent, mm, of an n x n grid."""
-    lo, hi = (origin - d / 2) / MM, (origin + (n - 0.5) * d) / MM
+    lo, hi = (origin - d / HALF) / MM, (origin + (n - 1) * d + d / HALF) / MM
     return [lo, hi, hi, lo]
 
 
@@ -143,7 +145,7 @@ assert distance <= MATCH_TOLERANCE
 # Dipoles, clusters and free vortices
 # -----------------------------------
 clusters = classify_vortices(positions, charges)
-counts = class_counts(clusters)
+counts = class_counts(clusters.dipoles, clusters.offsets)
 print(f"vortices per class: {counts}")
 box = extent_mm(n, dx, origin)
 fig, axes = plt.subplots(1, 2, figsize=(11, 5), layout="constrained", sharey=True)

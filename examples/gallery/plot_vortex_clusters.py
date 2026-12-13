@@ -55,12 +55,14 @@ PLUS, MINUS, DIPOLE = "r", "b", "g"
 # Tolerance on a found position, px: the cores' product is not bilinear, and
 # the CPU backend put the vortices up to 0.056 px off.
 POSITION_TOLERANCE = 0.1
+# A grid's centre is at half its size.
+HALF = 2
 
 
 def grid(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Return the pixel coordinates (x, y), x along the columns, from the centre."""
     y, x = np.indices(shape, dtype=np.float64)
-    return x - shape[1] // 2, y - shape[0] // 2
+    return x - shape[1] // HALF, y - shape[0] // HALF
 
 
 def field_of(vortices: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:

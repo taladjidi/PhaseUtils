@@ -10,7 +10,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
-from PhaseUtils.contrast import im_osc_fast_t
+from PhaseUtils.contrast import default_band, im_osc_fast_t
 from PhaseUtils.vortices import detect_vortices
 
 # Exit field of the NLSE example (Baker-Rasooli et al., Phys. Rev. A 108,
@@ -26,11 +26,16 @@ FLOOR = 0.1
 FAR = 1e6
 # The camera pixel is half the grid step, and a pixel is a grid step of 1.
 UPSAMPLE = 2
-# The default carrier of im_osc_fast_t, in rfft2 bins: (Ny // 4, (Nx // 2 + 1)
-# // 2).
-CARRIER_ROWS = 4
-CARRIER_COLS = 2
-HALF = 2
+# Zero-padding goes on both sides of the spectrum.
+SIDES = 2
+# Rad per turn, for the reference's phase.
+TAU = 2 * np.pi
+# Base of the ADC's levels: a b-bit ADC has 2**b of them.
+ADC_BASE = 2
+# Each detection has two coordinates (x, y).
+DIMENSIONS = 2
+# Variance of the quantisation of a unit step, DN^2 (EMVA 1288): 1/12.
+STEP_VARIANCE = 1 / 12
 # Sony IMX264 (FLIR BFS-PGE-50S5, mono), EMVA 1288 report:
 # https://softwareservices.flir.com/BFS-PGE-50S5/latest/EMVA/EMVA.html
 FULL_WELL = 11261  # e-, saturation capacity
@@ -61,7 +66,7 @@ def load_field() -> tuple[np.ndarray, float]:
 def upsample(field: np.ndarray) -> np.ndarray:
     """Return the field on a grid UPSAMPLE times finer, by zero-padding its spectrum."""
     n = field.shape[0]
-    pad = (UPSAMPLE - 1) * n // HALF
+    pad = (UPSAMPLE - 1) * n // SIDES
     spectrum = np.pad(np.fft.fftshift(np.fft.fft2(field)), pad)
     return np.fft.ifft2(np.fft.ifftshift(spectrum)) * UPSAMPLE**2
 
@@ -75,18 +80,16 @@ def interferogram(fine: np.ndarray) -> tuple[np.ndarray, float]:
     """
     ny, nx = fine.shape
     y, x = np.indices(fine.shape)
-    carrier = (ny // CARRIER_ROWS) * y / ny + (
-        (nx // HALF + 1) // CARRIER_COLS
-    ) * x / nx
+    row, col = default_band(fine.shape)[0]
+    carrier = row * y / ny + col * x / nx
     amplitude = np.abs(fine).max()
-    reference = amplitude * np.exp(-2j * np.pi * carrier)
+    reference = amplitude * np.exp(-1j * TAU * carrier)
     return np.abs(reference + fine) ** 2, amplitude**2
 
 
 def default_radius(shape: tuple[int, int]) -> int:
     """Return im_osc_fast_t's default filter radius, bins."""
-    ny, nx = shape
-    return min(ny, nx // HALF + 1) // HALF
+    return default_band(shape)[1]
 
 
 def overlap(a: np.ndarray, b: np.ndarray) -> float:
@@ -145,7 +148,7 @@ def chance_recall(
     rng: np.random.Generator,
 ) -> float:
     """Return the recall of count detections at random places and charges."""
-    positions = rng.uniform(0, size, (count, 2))
+    positions = rng.uniform(0, size, (count, DIMENSIONS))
     charges = rng.choice(np.unique(truth[1]), count)
     return total_matches((positions, charges), truth, radius) / len(truth[1])
 
@@ -153,21 +156,21 @@ def chance_recall(
 def score(
     frame: np.ndarray,
     radius: int,
-    smoothing: float,
+    mask: tuple[float, float],
     truth: tuple[np.ndarray, np.ndarray],
     xi: float,
-    floor: float = FLOOR,
 ) -> tuple[int, float, float]:
-    """Return the count, precision and recall of the vortices of a frame."""
-    found = vortex_arrays(
-        im_osc_fast_t(frame.astype(np.float32), radius), smoothing, floor
-    )
+    """Return the count, precision and recall of the vortices of a frame.
+
+    mask is the detection mask (smoothing, floor) of vortex_arrays.
+    """
+    found = vortex_arrays(im_osc_fast_t(frame.astype(np.float32), radius), *mask)
     return (len(found[1]), *match(found, truth, xi))
 
 
 def gain(bits: int) -> float:
     """Return the system gain K in DN/e-, the ADC range spanning ADC_RANGE (measured gain)."""
-    return (2**bits - 1) / ADC_RANGE
+    return (ADC_BASE**bits - 1) / ADC_RANGE
 
 
 def camera(
@@ -180,7 +183,7 @@ def camera(
     if bits is None:
         return rng.poisson(electrons).astype(np.float32)
     e = rng.poisson(electrons) + rng.normal(0, READ_NOISE, electrons.shape)
-    return np.clip(np.round(e * gain(bits)), 0, 2**bits - 1).astype(np.float32)
+    return np.clip(np.round(e * gain(bits)), 0, ADC_BASE**bits - 1).astype(np.float32)
 
 
 def expected_variance(mean: float, bits: int) -> float:
@@ -189,4 +192,4 @@ def expected_variance(mean: float, bits: int) -> float:
     K**2 * (mean + READ_NOISE**2) + 1/12: shot noise, read noise and the
     quantisation of a unit step.
     """
-    return gain(bits) ** 2 * (mean + READ_NOISE**2) + 1 / 12
+    return gain(bits) ** 2 * (mean + READ_NOISE**2) + STEP_VARIANCE

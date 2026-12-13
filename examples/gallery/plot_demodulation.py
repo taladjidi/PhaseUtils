@@ -17,9 +17,9 @@ from PhaseUtils import contrast
 
 # Interferogram size, px (rows, columns).
 SHAPE = (256, 256)
-# The carrier's bin (row, column) in the rfft2 spectrum: im_osc_fast_t's
-# default for this shape, (Ny // 4, (Nx // 2 + 1) // 2) (PhaseUtils/contrast.py).
-CARRIER = (SHAPE[0] // 4, (SHAPE[1] // 2 + 1) // 2)
+# The carrier's bin (row, column) in the rfft2 spectrum and the band's radius,
+# bins: im_osc_fast_t's defaults for this shape (PhaseUtils/contrast.py).
+CARRIER, RADIUS = contrast.default_band(SHAPE)
 # The probe's 1/e^2 intensity radius, px.
 WAIST = 40.0
 # The probe's tilt off the carrier, in spectrum bins (rows, columns): an
@@ -39,17 +39,21 @@ WAVEVECTOR_TOLERANCE = 1e-5
 # Amplitude ratio |field| / |truth| - 1: the band's decimation scale makes the
 # field E_ref * E with E_ref = 1; measured 1.3e-6.
 AMPLITUDE_TOLERANCE = 1e-5
+# Rad per turn.
+TAU = 2 * np.pi
+# A grid's centre is at half its size.
+HALF = 2
 
 
 def grid(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Return the pixel coordinates (x, y), x along the columns, from the centre."""
     y, x = np.indices(shape, dtype=np.float64)
-    return x - shape[1] // 2, y - shape[0] // 2
+    return x - shape[1] // HALF, y - shape[0] // HALF
 
 
 def wavevector(bins: tuple[int, int], shape: tuple[int, int]) -> np.ndarray:
     """Return (kx, ky) in rad / px of a tilt of (row, column) spectrum bins."""
-    return 2 * np.pi * np.array([bins[1] / shape[1], bins[0] / shape[0]])
+    return TAU * np.array([bins[1] / shape[1], bins[0] / shape[0]])
 
 
 def probe(x: np.ndarray, y: np.ndarray, k: np.ndarray) -> np.ndarray:
@@ -108,9 +112,8 @@ fig, ax = plt.subplots(1, 3, figsize=(12, 4), layout="constrained")
 ax[0].imshow(image, cmap="gray")
 ax[0].set_title("Interferogram")
 ax[1].imshow(np.fft.fftshift(spectrum, axes=0), cmap="magma")
-radius = min(SHAPE[0], SHAPE[1] // 2 + 1) // 2
 ax[1].add_patch(
-    plt.Circle((CARRIER[1], CARRIER[0] + SHAPE[0] // 2), radius, fill=False, color="c")
+    plt.Circle((CARRIER[1], CARRIER[0] + SHAPE[0] // 2), RADIUS, fill=False, color="c")
 )
 ax[1].set_title("log |rfft2|, band about the carrier")
 shown = ax[2].imshow(np.where(bright, np.angle(field), np.nan), cmap="twilight")
