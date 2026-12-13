@@ -6,13 +6,13 @@
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add git+https://github.com/Quantum-Optics-LKB/PhaseUtils
+uv add git+https://github.com/taladjidi/PhaseUtils@feat/native-build
 ```
 
 Optional extras: `plot` (matplotlib), `contrast` (scikit-image) and `slm` (opencv-python, screeninfo). For example:
 
 ```bash
-uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/Quantum-Optics-LKB/PhaseUtils"
+uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/taladjidi/PhaseUtils@feat/native-build"
 ```
 
 ## Dependencies
