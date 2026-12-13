@@ -16,6 +16,7 @@ from test_contrast import (
     RADIUS_08301817,
     _interferogram,
     _overlap,
+    _parabola_peak,
     _scan_08301817,
     _tilted_beam,
 )
@@ -33,6 +34,8 @@ SLOTS = 3
 ROW_PADDING = 32
 # a pixel pitch (m)
 PITCH = 3.45e-6
+# Live's rigid shift against its closed form, in bins: measured max 5.8e-5 (numpy; MLX 5.7e-5)
+TOL_LIVE_RIGID_BINS = 1e-4
 # slot s's beam is tilted by s TILT_STEP (column, row) bins off the carrier
 TILT_STEP = (1.6, -0.9)
 
@@ -363,3 +366,28 @@ def test_live_pairs_a_planted_dipole(backend):
     assert sorted(host(out.vortices.charges)) == [-1, 1]
     assert len(host(out.clusters.dipoles)) == 1
     assert len(host(out.clusters.members)) == 0
+
+
+def test_live_rigid_shift_closed_form(backend):
+    rows, cols = SHAPE
+    memory = np.zeros((SLOTS, rows, cols + ROW_PADDING), dtype=np.uint16)
+    buffer = memory[..., :cols]
+    for slot in range(SLOTS):
+        tilt = (slot * TILT_STEP[0], slot * TILT_STEP[1])
+        buffer[slot] = np.round(COUNTS * _tilted_beam(SHAPE, tilt)).astype(np.uint16)
+    live = _live(backend, buffer, rest=buffer[0].copy())
+    try:
+        got = np.stack(
+            [
+                host(live(slot, Stage.FIELD, wavevector=True).wavevector)
+                for slot in range(SLOTS)
+            ]
+        )
+    finally:
+        live.close()
+    bins = got * np.array([cols, rows]) * PITCH / (2 * np.pi)
+    expected = [
+        [_parabola_peak(slot * TILT_STEP[0]), _parabola_peak(slot * TILT_STEP[1])]
+        for slot in range(SLOTS)
+    ]
+    np.testing.assert_allclose(bins, expected, atol=TOL_LIVE_RIGID_BINS)

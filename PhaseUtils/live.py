@@ -156,7 +156,7 @@ class Live:
         center: tuple[int, int],
         radius: int,
         reference=None,
-        rest=None,
+        rest: Any = None,
         pitch: float = 1.0,
         smoothing: float = 1.0,
         floor: float = 0.1,

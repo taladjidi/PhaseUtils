@@ -50,6 +50,10 @@ MOST_ELEMENTS = 2**31 - 1
 # The vertex of the parabola through (-1, a), (0, b), (1, d) is
 # PARABOLA_HALF (a - d) / (a - 2 b + d).
 PARABOLA_HALF = 0.5
+# A lag past this fraction of an axis reads negative (circular correlation).
+HALF_AXIS = 0.5
+# Radians in a turn: wavevector's rad per bin.
+TWO_PI = 2 * np.pi
 
 
 class Band(NamedTuple):
@@ -453,7 +457,7 @@ def offset(band_spectrum, rest=None):
     Returns:
         Any: With rest, rigid_shift: the shift of the band power from rest's.
             Without, centroid: the centroid of ``|D|``. float64 on the CPU,
-            float32 on a device.
+            float32 on a device. NaN where a band power is all zero (rigid_shift).
     """
     if rest is None:
         return centroid(moments(band_spectrum))
@@ -522,6 +526,7 @@ def rigid_shift(band_spectrum, rest):
 
     Returns:
         Any: (column, row) shift in bins: float64 on the CPU, float32 on a device.
+            NaN for a plane whose band power, or rest's, is all zero.
     """
     product = power_spectrum(band_spectrum) * rest
     return correlation_peak(irfft2(product, tuple(band_spectrum.shape[-2:])))
@@ -538,7 +543,8 @@ def correlation_peak(correlation):
         correlation (Any): ``(..., rows, cols)`` real circular correlation.
 
     Returns:
-        Any: float64 on the CPU, float32 on a device.
+        Any: float64 on the CPU, float32 on a device. NaN for a plane whose
+            maximum is not positive (an all-zero band power).
     """
     found, dev = backend(correlation)
     xp = dev.xp
@@ -562,15 +568,16 @@ def correlation_peak(correlation):
     if found is Backend.CPU:
         values = values.astype(np.float64)
     peak = values[..., 0]
-    column = col + vertex(values[..., 3], peak, values[..., 4])
-    line = row + vertex(values[..., 1], peak, values[..., 2])
-    return xp.stack(
+    column = col.astype(peak.dtype) + vertex(values[..., 3], peak, values[..., 4])
+    line = row.astype(peak.dtype) + vertex(values[..., 1], peak, values[..., 2])
+    shift = xp.stack(
         [
-            xp.where(column > cols / 2, column - cols, column),
-            xp.where(line > rows / 2, line - rows, line),
+            xp.where(column > cols * HALF_AXIS, column - cols, column),
+            xp.where(line > rows * HALF_AXIS, line - rows, line),
         ],
         axis=-1,
     )
+    return xp.where(peak[..., None] > 0, shift, xp.nan)
 
 
 def vertex(before, peak, after):
@@ -602,7 +609,6 @@ def wavevector(bins, image: tuple[int, int], pitch: float):
         Any: ``(..., 2)`` (kx, ky), of bins' backend and dtype.
     """
     _, dev = backend(bins)
-    two_pi = 2 * np.pi
-    kx = two_pi * bins[..., 0] / (image[1] * pitch)
-    ky = two_pi * bins[..., 1] / (image[0] * pitch)
+    kx = TWO_PI * bins[..., 0] / (image[1] * pitch)
+    ky = TWO_PI * bins[..., 1] / (image[0] * pitch)
     return dev.xp.stack([kx, ky], axis=-1)

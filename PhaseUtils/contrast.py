@@ -568,7 +568,7 @@ def carrier_offset(
     radius: int = 0,
     center: tuple[int, int] | None = None,
     pitch: float = 1.0,
-    rest=None,
+    rest: Any = None,
 ) -> Any:
     """Return the wavevector of the field about the fixed carrier, (kx, ky).
 
@@ -598,7 +598,8 @@ def carrier_offset(
 
     Returns:
         Any: (..., 2) (kx, ky) of im's backend: float64 on numpy, float32 on
-            a device.
+            a device. With rest, NaN for a frame whose band power, or rest's,
+            is all zero.
 
     Raises:
         ValueError: If rest is not (Ny, Nx).

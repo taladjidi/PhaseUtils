@@ -25,6 +25,7 @@ from conftest import BACKEND_OF, host, on_backend
 
 from PhaseUtils import contrast
 from PhaseUtils.kernels import Backend, find_backend
+from PhaseUtils.kernels.contrast import correlation_peak
 
 # signal amplitude: mean and modulation depth (units of |E_ref|)
 A0 = 0.5
@@ -302,6 +303,37 @@ def test_carrier_offset_rigid_shift_from_rest(backend, shape):
     bins = k * np.array([shape[1], shape[0]]) * PITCH / (2 * np.pi)
     expected = [[_parabola_peak(TILT_BINS[0]), _parabola_peak(TILT_BINS[1])], [0, 0]]
     np.testing.assert_allclose(bins, expected, atol=TOL_RIGID_BINS)
+
+
+@pytest.mark.parametrize(
+    "cell", [(3, 5), (10, 8), (10, 9), (11, 12), (20, 16), (17, 3)]
+)
+def test_correlation_peak_closed_form(backend, cell):
+    rows, cols = 20, 16
+    row, col = cell[0], cell[1]
+    correlation = np.zeros((rows, cols), dtype=np.float32)
+    correlation[row % rows, col % cols] = 1
+    got = host(correlation_peak(on_backend(backend, correlation)))
+    # a lag strictly past half the axis reads negative; exactly half stays
+    expected = [
+        col - cols if col % cols > cols / 2 else col % cols,
+        row - rows if row % rows > rows / 2 else row % rows,
+    ]
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_carrier_offset_rest_nan_on_zero_power(backend):
+    shape = SHAPES_FAST[0]
+    beam = _tilted_beam(shape, TILT_BINS)
+    zeros = np.zeros(shape, dtype=beam.dtype)
+    carrier = (shape[0] // 4, shape[1] // 4)
+    for im, rest in [(zeros, beam), (beam, zeros)]:
+        k = host(
+            contrast.carrier_offset(
+                on_backend(backend, im), center=carrier, rest=on_backend(backend, rest)
+            )
+        )
+        assert np.isnan(k).all()
 
 
 def test_carrier_offset_rejects_another_rest_shape():
