@@ -466,6 +466,25 @@ def test_the_kernel_refuses_bad_arguments():
     assert partner.tolist() == [1, 0, -1] and root.tolist() == [-1, -1, 2]
 
 
+def test_rule_two_alone_refuses_bad_arguments():
+    """libphaseutils_cpu's classify_clusters checks its signs, positions and dipoles."""
+    p, sign = np.array([(0.0, 0.0), (1.0, 0.0), (5.0, 0.0)]), np.array([1, -1, 1])
+    alone = np.array([-1, -1, -1])
+    bad = {
+        "sign": (p, sign * 2, alone),
+        "position": (np.where(p == 5.0, np.nan, p), sign, alone),
+        "one-sided dipole": (p, sign, np.array([1, -1, -1])),
+        "same-sign dipole": (p, sign, np.array([2, -1, 0])),
+        "partner out of range": (p, sign, np.array([3, -1, -1])),
+    }
+    for name, (positions, s, partner) in bad.items():
+        with pytest.raises(RuntimeError, match="classify_clusters"):
+            classify.clusters_on_host(positions, s, partner)
+            pytest.fail(name)
+    root, _ = classify.clusters_on_host(p, sign, np.array([1, 0, -1]))
+    assert root.tolist() == [-1, -1, 2]
+
+
 def test_near_ties_one_ulp_apart_are_told_apart(backend):
     """Two opposite vortices at 1 + 1 float32 ulp and 1 from 0: the nearer pairs."""
     positions = [

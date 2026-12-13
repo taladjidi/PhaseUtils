@@ -9,13 +9,15 @@ arithmetic are those of native/cpu/include/phaseutils_cpu.h.
 
 numpy runs libphaseutils_cpu alone, on k-d trees. On a device, rule 1's
 rounds run as the kernels of shared_source/classify.h, on a uniform grid
-(which only sets how far its searches look, never what they find), for at
-most MOST_PASSES pairing passes in all, each a host sync, and none that
-leaves more vortices waiting on ties than it pairs; the round left
-unsettled is undone and libphaseutils_cpu goes on from it, then runs rule 2.
-A grid with a cell over MOST_PER_CELL leaves rule 1 to the CPU from round 0.
-CUDA's distances are the CPU's bit for bit, so its answer is too; Metal's
-rounds are float32.
+(which only sets how far its searches look, never what they find), for
+MOST_PASSES pairing passes, queued with no host sync between them: the
+device keeps rule 1's state (ctl), and passes after it is settled do
+nothing. Once rule 1 is done, libphaseutils_cpu runs rule 2 alone; else (the
+passes ran out, or one left more vortices waiting on ties than it paired)
+the round left unsettled is undone and libphaseutils_cpu goes on from it,
+then runs rule 2. A grid with a cell over MOST_PER_CELL leaves rule 1 to the
+CPU from round 0. CUDA's distances are the CPU's bit for bit, so its answer
+is too; Metal's rounds are float32.
 
 Nothing here imports a device library.
 """
@@ -46,22 +48,23 @@ RING_SLACK = 0.01
 SLACK_EPSILONS = 8
 # Most vortices one call takes: indices are int32.
 MOST_VORTICES = 2**31 - 1
-# Which vortices a grid holds (cells_one of classify.h): every one, or those
-# in no dipole.
-KEEP_EVERY, KEEP_LEFT = 0, 1
-# Rule 1 rebuilds its grid over the vortices left once they are at most this
-# fraction of those it holds, so that searches skip the paired ones (the
-# 76k-vortex frame: 74% pair in the first round).
-REBUILD_BELOW = 0.5
-# Pairing passes a device runs in all before the CPU takes over: a pass
-# pairs at least the least index waiting, so a chain of ties takes one a
-# dipole, each a host sync. Uniform random frames take one a round, five in
-# all; the 08301817 defect frames (5k-10k vortices) seven.
+# Pairing passes a device runs, all queued at once, before the CPU takes
+# over: a pass pairs at least the least index waiting, so a chain of ties
+# takes one a dipole. Uniform random frames take one a round, seven in all
+# for the live frame (bench/live.py, 21736 vortices); the 08301817 defect
+# frames (5k-10k vortices) seven.
 MOST_PASSES = 8
+# ctl's entries and rule 1's phases (classify.h CLASSIFY_ROUND ...).
+ROUND, PHASE = 0, 1
+CTL = 3
+START, PASS, DONE, HANDOVER = 0, 1, 2, 3
 # Vortices in a grid cell at most before the CPU takes rule 1 from round 0:
 # a crowded cell (a dense core in a wide box) makes each of its vortices
 # scan it all; uniform frames hold at most about 12 (CELL_OCCUPANCY 2).
 MOST_PER_CELL = 64
+# nearest_one's outputs: each vortex's least distance^2, the least index at
+# it and whether several are.
+NEAR_NAMES = ("near", "witness", "tied")
 
 
 def counts(positions, charges) -> int:
@@ -164,23 +167,20 @@ def scalar(dev: ModuleType, value: int):
     return dev.from_host(np.array([value], dtype=np.int32))
 
 
-def build_grid(dev: ModuleType, run: dict, keep: int, count: int) -> dict:
-    """Return a grid of the vortices keep selects, sized for count of them.
+def build_grid(dev: ModuleType, run: dict) -> dict:
+    """Return the grid of the vortices.
 
     Args:
         dev (ModuleType): The backend (kernels/cuda.py, metal.py).
-        run (dict): The call's arrays: pos, corner, partner, sign; n and the
-            box, lower and upper.
-        keep (int): KEEP_EVERY or KEEP_LEFT (cells_one of
-            classify.h).
-        count (int): How many it keeps, at most.
+        run (dict): The call's arrays: pos, corner; n and the box, lower and
+            upper.
 
     Returns:
         dict: home, order, spos, first, last, ring and size, in classify.h's
             argument order.
     """
     n, header = run["n"], run["header"]
-    cell, cols, rows = grid(run["lower"], run["upper"], count)
+    cell, cols, rows = grid(run["lower"], run["upper"], n)
     shift, inv = scale(cell)
     size = dev.from_host(np.array([n, cols, rows, shift], dtype=np.int32))
     inputs = {
@@ -188,8 +188,6 @@ def build_grid(dev: ModuleType, run: dict, keep: int, count: int) -> dict:
         "corner": run["corner"],
         "inv": dev.from_host(np.array([inv], dtype=np.float32)),
         "size": size,
-        "keep": scalar(dev, keep),
-        "partner": run["partner"],
     }
     (home,) = dev.launch(
         "cells_one", header, n, inputs, {"home": Output((n,), np.int32)}
@@ -213,97 +211,130 @@ def build_grid(dev: ModuleType, run: dict, keep: int, count: int) -> dict:
     }
 
 
-def grid_inputs(run: dict, grid: dict) -> dict:
-    """Return the inputs of a search kernel: pos, sign, partner, then the grid."""
-    return {"pos": run["pos"], "sign": run["sign"], "partner": run["partner"], **grid}
+def search_inputs(run: dict, grid: dict, rest: dict) -> dict:
+    """Return the inputs of the searches (nearest_one ... best_one): the grid's, then rest."""
+    return {
+        "pos": run["pos"],
+        "sign": run["sign"],
+        "partner": run["partner"],
+        **grid,
+        **rest,
+    }
 
 
-def pair_round(dev: ModuleType, run: dict, grid: dict, near: list, round_no: int):
-    """Pair one round's dipoles into run's partner and round, within run's passes.
+def nearest(dev: ModuleType, run: dict, grid: dict, near: list, ctl, counts) -> tuple:
+    """Queue a pass's searches: nearest_one in state ctl if counts is None (the first
+    pass), else nearest_settle_one, which settles the last pass (counts, ctl) first.
+
+    Returns:
+        tuple: near, witness and tied, and the pass's state.
+    """
+    n, header = run["n"], run["header"]
+    near_in = dict(zip([f"{name}_in" for name in NEAR_NAMES], near, strict=True))
+    outputs = {
+        name: Output((n,), dtype)
+        for name, dtype in zip(NEAR_NAMES, (dev.REAL, np.int32, np.int32), strict=True)
+    }
+    if counts is None:
+        inputs = search_inputs(run, grid, {"ctl": ctl, **near_in})
+        return dev.launch("nearest_one", header, n, inputs, outputs), ctl
+    else:
+        inputs = search_inputs(run, grid, {"counts": counts, "ctl_in": ctl, **near_in})
+        *near, ctl = dev.launch(
+            "nearest_settle_one",
+            header,
+            n,
+            inputs,
+            {**outputs, "ctl": Output((CTL,), np.int32)},
+        )
+        return near, ctl
+
+
+def one_pass(dev: ModuleType, run: dict, grid: dict, near: list, ctl, counts) -> tuple:
+    """Queue rule 1's pass that ctl, as the last pass's counts settle it, says: a
+    round's searches if it starts one, then a pairing.
 
     Args:
         dev (ModuleType): The backend.
-        run (dict): The call's arrays, partner and round updated; passes, the
-            passes left, lowered.
-        grid (dict): The round's grid (build_grid).
+        run (dict): The call's arrays, partner and round updated.
+        grid (dict): The grid (build_grid).
         near (list): near, witness and tied, as nearest_one left them.
-        round_no (int): The round.
+        ctl: Rule 1's state (classify.h) before the last pass.
+        counts: The last pass's counts (count_one), None before the first.
 
     Returns:
-        int | None: The vortices it paired, two a dipole, or None if the
-            passes ran out first or a pass left more waiting than it paired.
+        tuple: near, as nearest_one leaves it; the state the pass ran in; its counts.
     """
-    n, header, taken = run["n"], run["header"], 0
-    step = scalar(dev, round_no)
-    while run["passes"] > 0:
-        run["passes"] -= 1
-        inputs = grid_inputs(run, grid)
-        inputs.update(near=near[0], witness=near[1], tied=near[2])
-        (best,) = dev.launch(
-            "best_one", header, n, inputs, {"best": Output((n,), np.int32)}
-        )
-        run["partner"], run["round"], state = dev.launch(
-            "accept_one",
-            header,
-            n,
-            {
-                "best": best,
-                "partner_in": run["partner"],
-                "round_in": run["round"],
-                "size": grid["size"],
-                "step": step,
+    n, header = run["n"], run["header"]
+    near, ctl = nearest(dev, run, grid, near, ctl, counts)
+    (best,) = dev.launch(
+        "best_one",
+        header,
+        n,
+        search_inputs(
+            run, grid, {"ctl": ctl, **dict(zip(NEAR_NAMES, near, strict=True))}
+        ),
+        {"best": Output((n,), np.int32)},
+    )
+    run["partner"], run["round"], state = dev.launch(
+        "accept_one",
+        header,
+        n,
+        {
+            "best": best,
+            "partner_in": run["partner"],
+            "round_in": run["round"],
+            "size": grid["size"],
+            "ctl": ctl,
+        },
+        {name: Output((n,), np.int32) for name in ("partner", "round", "state")},
+    )
+    (counts,) = dev.launch(
+        "count_one",
+        header,
+        n,
+        {"state": state, "size": grid["size"]},
+        {"counts": Output((2,), np.int32, 0, atomic=True)},
+    )
+    return near, ctl, counts
+
+
+def dipoles(dev: ModuleType, run: dict):
+    """Queue rule 1 on the device, MOST_PASSES passes, into run's partner and round.
+
+    Returns:
+        The state after the last pass, on the device: its round and phase
+        say whether rule 1 is done or the CPU goes on from that round.
+    """
+    n, header = run["n"], run["header"]
+    grid = build_grid(dev, run)
+    crowd = (grid["last"] - grid["first"]).max()[None].astype(dev.xp.int32)
+    dtypes = (np.int32, np.int32, dev.REAL, np.int32, np.int32)
+    names = ("partner", "round", *NEAR_NAMES)
+    ctl, run["partner"], run["round"], *near = dev.launch(
+        "begin_one",
+        header,
+        n,
+        {"crowd": crowd, "limit": scalar(dev, MOST_PER_CELL), "size": grid["size"]},
+        {
+            "ctl": Output((CTL,), np.int32),
+            **{
+                name: Output((n,), dtype)
+                for name, dtype in zip(names, dtypes, strict=True)
             },
-            {name: Output((n,), np.int32) for name in ("partner", "round", "state")},
-        )
-        paired, waiting = dev.to_host(
-            dev.xp.stack([(state == 1).sum(), (state == 2).sum()])
-        )
-        taken += int(paired)
-        if waiting == 0:
-            return taken
-        elif waiting > paired:
-            # Ties chain most of those waiting (a lattice): one pair a pass.
-            return None
-    return None
-
-
-def dipoles(dev: ModuleType, run: dict) -> int:
-    """Rule 1 on the device, round after round, into run's partner and round.
-
-    Returns:
-        int: The first round it did not finish, undone: the CPU's to run.
-    """
-    n, header, xp = run["n"], run["header"], dev.xp
-    grid, held, left = build_grid(dev, run, KEEP_EVERY, n), n, n
-    if int(dev.to_host((grid["last"] - grid["first"]).max()[None])[0]) > MOST_PER_CELL:
-        return 0
-    names = ("near", "witness", "tied")
-    dtypes = (dev.REAL, np.int32, np.int32)
-    near = [dev.from_host(np.zeros(n, dtype=dtype)) for dtype in dtypes]
-    for round_no in range(n + 1):
-        if left <= held * REBUILD_BELOW:
-            grid, held = build_grid(dev, run, KEEP_LEFT, left), left
-        inputs = grid_inputs(run, grid)
-        inputs.update(
-            again=scalar(dev, int(round_no > 0)),
-            near_in=near[0],
-            witness_in=near[1],
-            tied_in=near[2],
-        )
-        outputs = {
-            name: Output((n,), dtype) for name, dtype in zip(names, dtypes, strict=True)
-        }
-        near = dev.launch("nearest_one", header, n, inputs, outputs)
-        taken = pair_round(dev, run, grid, near, round_no)
-        if taken is None:
-            undone = run["round"] == round_no
-            run["partner"] = xp.where(undone, -1, run["partner"])
-            run["round"] = xp.where(undone, -1, run["round"])
-            return round_no
-        elif taken == 0:
-            return round_no
-        left -= taken
-    return n + 1
+        },
+    )
+    counts = None
+    for _ in range(MOST_PASSES):
+        near, ctl, counts = one_pass(dev, run, grid, near, ctl, counts)
+    (ctl,) = dev.launch(
+        "settle_one",
+        header,
+        1,
+        {"counts": counts, "ctl_in": ctl},
+        {"ctl": Output((CTL,), np.int32)},
+    )
+    return ctl
 
 
 @functools.cache
@@ -318,6 +349,20 @@ def native():
         ctypes.c_size_t,
         ctypes.c_int32,
         *(pointer,) * 4,
+    )
+
+
+@functools.cache
+def native_clusters():
+    """Return libphaseutils_cpu's classify_clusters, typed: loaded on first use."""
+    pointer = ctypes.c_void_p
+    # positions, sign, n, partner, root, work (phaseutils_cpu.h).
+    return kernels_of(Backend.CPU).bind(
+        "phaseutils_cpu_classify_clusters",
+        pointer,
+        pointer,
+        ctypes.c_size_t,
+        *(pointer,) * 3,
     )
 
 
@@ -367,6 +412,37 @@ def on_host(
     return partner, rounds, root, work.value
 
 
+def clusters_on_host(
+    positions: np.ndarray, sign: np.ndarray, partner: np.ndarray
+) -> tuple[np.ndarray, int]:
+    """Return each vortex's cluster root by rule 2 alone, run on libphaseutils_cpu.
+
+    Args:
+        positions (np.ndarray): ``(n, 2)`` float64, finite.
+        sign (np.ndarray): ``(n,)`` int8 signs.
+        partner (np.ndarray): ``(n,)`` int32 partners of rule 1's dipoles, all
+            of them, or -1.
+
+    Returns:
+        tuple: The ``(n,)`` int32 roots and the work (phaseutils_cpu.h).
+    """
+    p = np.ascontiguousarray(positions, dtype=np.float64)
+    sign = np.ascontiguousarray(sign, dtype=np.int8)
+    partner = np.ascontiguousarray(partner, dtype=np.int32)
+    root = np.empty(len(sign), dtype=np.int32)
+    work = ctypes.c_uint64()
+    status = native_clusters()(
+        p.ctypes.data,
+        sign.ctypes.data,
+        len(sign),
+        partner.ctypes.data,
+        root.ctypes.data,
+        ctypes.byref(work),
+    )
+    kernels_of(Backend.CPU).check(status, "classify_clusters")
+    return root, work.value
+
+
 def signs(charges, dtype):
     """Return the charges' signs as dtype, 0 for a zero or NaN charge."""
     return (charges > 0).astype(dtype) - (charges < 0).astype(dtype)
@@ -390,11 +466,13 @@ def on_device(dev: ModuleType, positions, charges) -> tuple[np.ndarray, ...]:
     n, xp = len(charges), dev.xp
     if n == 0:
         return tuple(np.empty(0, dtype=np.int32) for _ in range(3))
+    # One copy, which rule 2 needs anyway, gives the box: no sync on device reductions.
+    host = dev.to_host(dev.cast(positions, np.float64))
+    # x and y in rows: numpy reduces an (n, 2) array's axis 0 some 30 times slower.
+    xy = np.ascontiguousarray(host.T).astype(dev.REAL)
+    lower, upper = xy.min(axis=1).astype(np.float64), xy.max(axis=1).astype(np.float64)
+    check_box(lower, upper, finite=bool(np.isfinite(xy).all()))
     p = dev.cast(positions, dev.REAL)
-    bad = (~xp.isfinite(p)).sum()[None].astype(p.dtype)
-    box = dev.to_host(xp.concatenate([p.min(axis=0), p.max(axis=0), bad]))
-    lower, upper = box[:2].astype(np.float64), box[2:4].astype(np.float64)
-    check_box(lower, upper, finite=box[4] == 0)
     sign = signs(charges, xp.int32)
     run = {
         "n": n,
@@ -404,19 +482,18 @@ def on_device(dev: ModuleType, positions, charges) -> tuple[np.ndarray, ...]:
         "upper": upper,
         "corner": dev.from_host(lower.astype(dev.REAL)),
         "sign": sign,
-        "partner": dev.from_host(np.full(n, -1, dtype=np.int32)),
-        "round": dev.from_host(np.full(n, -1, dtype=np.int32)),
-        "passes": MOST_PASSES,
     }
-    first_round = dipoles(dev, run)
-    partner, rounds, sign = dev.to_host(xp.stack([run["partner"], run["round"], sign]))
-    return on_host(
-        dev.to_host(dev.cast(positions, np.float64)),
-        sign.astype(np.int8),
-        first_round,
-        partner,
-        rounds,
-    )[:3]
+    ctl = dipoles(dev, run)
+    found = dev.to_host(xp.concatenate([run["partner"], run["round"], sign, ctl]))
+    partner, rounds, sign = found[:n], found[n : 2 * n], found[2 * n : 3 * n]
+    round_no, phase = found[3 * n + ROUND], found[3 * n + PHASE]
+    # The round left unsettled (none if rule 1 is done) goes back to the CPU.
+    undone = rounds == round_no
+    partner, rounds = (np.where(undone, -1, a) for a in (partner, rounds))
+    if phase == DONE:
+        return partner, rounds, clusters_on_host(host, sign.astype(np.int8), partner)[0]
+    else:
+        return on_host(host, sign.astype(np.int8), int(round_no), partner, rounds)[:3]
 
 
 def classify_vortices(positions, charges) -> tuple[np.ndarray, ...]:

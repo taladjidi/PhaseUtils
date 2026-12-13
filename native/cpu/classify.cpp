@@ -569,19 +569,29 @@ int clusters(Classify &s, std::int32_t *root) {
     return PHASEUTILS_CPU_OK;
 }
 
+// Whether partner holds dipoles, each of a + and a - vortex, both ways.
+bool valid_partners(const std::int8_t *sign, std::size_t n, const std::int32_t *partner) {
+    for (std::size_t i = 0; i < n; ++i) {
+        std::int32_t j = partner[i];
+        if (j != NONE && (j < 0 || static_cast<std::size_t>(j) >= n ||
+                          partner[j] != static_cast<std::int32_t>(i) || sign[i] * sign[j] >= 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Whether partner and round hold dipoles of rounds before first_round only,
 // each of a + and a - vortex, both ways.
 bool valid_dipoles(const std::int8_t *sign, std::size_t n, std::int32_t first_round,
                    const std::int32_t *partner, const std::int32_t *round) {
+    if (!valid_partners(sign, n, partner)) {
+        return false;
+    }
     for (std::size_t i = 0; i < n; ++i) {
         std::int32_t j = partner[i];
-        if (j == NONE) {
-            if (round[i] != NONE) {
-                return false;
-            }
-        } else if (j < 0 || static_cast<std::size_t>(j) >= n || partner[j] != static_cast<std::int32_t>(i) ||
-                   round[i] != round[j] || round[i] < 0 || round[i] >= first_round ||
-                   sign[i] * sign[j] >= 0) {
+        if (j == NONE ? round[i] != NONE
+                      : round[i] != round[j] || round[i] < 0 || round[i] >= first_round) {
             return false;
         }
     }
@@ -616,6 +626,28 @@ int phaseutils_cpu_classify_vortices(const double *positions, const int8_t *sign
         Classify s{positions, sign, n, partner, round, {}, {}, {}, {}, {}, {}, {}, {}, {}};
         int status = dipoles(s, first_round);
         status = status != PHASEUTILS_CPU_OK ? status : clusters(s, root);
+        if (work != nullptr) {
+            *work = s.work.load();
+        }
+        return status;
+    } catch (const std::bad_alloc &) {
+        return PHASEUTILS_CPU_NO_MEMORY;
+    }
+}
+
+int phaseutils_cpu_classify_clusters(const double *positions, const int8_t *sign, size_t n,
+                                     const int32_t *partner, int32_t *root, uint64_t *work) {
+    if (n > 0 && (positions == nullptr || sign == nullptr || partner == nullptr || root == nullptr)) {
+        return PHASEUTILS_CPU_BAD_ARGUMENT;
+    } else if (n > INT32_MAX || !valid_vortices(positions, sign, n) ||
+               !valid_partners(sign, n, partner)) {
+        return PHASEUTILS_CPU_BAD_ARGUMENT;
+    }
+    try {
+        // Rule 2 reads partner only: the dipoles are the caller's, as given.
+        Classify s{positions, sign, n, const_cast<std::int32_t *>(partner), nullptr,
+                   {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        int status = clusters(s, root);
         if (work != nullptr) {
             *work = s.work.load();
         }

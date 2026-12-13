@@ -9,7 +9,7 @@
 /* Raised with any change to the exports, a function added included;
    PhaseUtils/_native.py's ABI_VERSIONS["cpu"] holds the same number and
    refuses any other. */
-#define PHASEUTILS_CPU_ABI_VERSION 4
+#define PHASEUTILS_CPU_ABI_VERSION 5
 
 #if defined(__GNUC__)
 #define PHASEUTILS_CPU_API __attribute__((visibility("default")))
@@ -105,6 +105,13 @@ PHASEUTILS_CPU_API int phaseutils_cpu_vortex_place_c128(
 PHASEUTILS_CPU_API int phaseutils_cpu_classify_vortices(
     const double *positions, const int8_t *sign, size_t n, int32_t first_round,
     int32_t *partner, int32_t *round, int32_t *root, uint64_t *work);
+
+/* Rule 2 of classify_vortices alone, rule 1 done: partner holds all its
+   dipoles (a device's, kernels/classify.py), each vortex's partner or -1,
+   each of a + and a - vortex, both ways. root and *work as there. */
+PHASEUTILS_CPU_API int phaseutils_cpu_classify_clusters(
+    const double *positions, const int8_t *sign, size_t n,
+    const int32_t *partner, int32_t *root, uint64_t *work);
 
 /* contrast (PhaseUtils/kernels/contrast.py, native/cpu/contrast.cpp): an
    off-axis interferogram's per-frame steps. Complex arrays are complex64,
