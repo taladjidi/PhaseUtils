@@ -199,6 +199,36 @@ def test_a_nan_plane_is_masked(backend):
     np.testing.assert_array_equal(found, alone)
 
 
+# Planes for host_least, |A| uniform in [0, scale]: at 1e18 its squares reach
+# 1e36 and its 4096 sum (1.4e39) passes float32's 3.4e38, a 64-point row's
+# (6.4e37 at most) not; at 1e20 its squares pass it; at 255 over 1080 x 1920 a
+# float32 sum drifts by 3e-4 (Apple M3 Max, numpy 2.2.6).
+BRIGHT = {
+    "sum": ((64, 64), 1e18),
+    "square": ((64, 64), 1e20),
+    "camera": ((1080, 1920), 255.0),
+}
+# host_least's relative error against float64: float32 row dots summed in
+# float64, 1.2e-9 measured for "camera".
+LEAST_RTOL = 1e-6
+# The floor host_least scales the mean intensity by.
+LEAST_FLOOR = 0.5
+
+
+@pytest.mark.parametrize("which", BRIGHT)
+def test_the_least_intensity_is_float64_s(which):
+    """host_least of a complex64 plane whose float32 sum overflows or drifts is float64's."""
+    shape, scale = BRIGHT[which]
+    rng = np.random.default_rng(2)
+    phase = np.exp(2j * np.pi * rng.random(shape))
+    A = (scale * rng.random(shape) * phase).astype(np.complex64)[None]
+    expected = LEAST_FLOOR * np.mean(
+        np.abs(A.astype(np.complex128)) ** 2, axis=(-2, -1)
+    )
+    got = vortices.host_least(A, LEAST_FLOOR)
+    np.testing.assert_allclose(got, expected, rtol=LEAST_RTOL, atol=0)
+
+
 def mid_gap(sums):
     """Return a least between two box means, far from both, near their median."""
     s = np.sort(sums)

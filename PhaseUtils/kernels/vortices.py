@@ -326,14 +326,33 @@ def plaquette_vortices(
     return n, found, corners.view(dev.xp.complex64)
 
 
-def host_least(stack: np.ndarray, floor: float) -> np.ndarray:
-    """Return each plane's least mean intensity: floor x its mean |A|^2, float64.
+def plane_power(stack: np.ndarray) -> np.ndarray:
+    """Return each plane's sum of |A|^2, float64: its rows' dots summed in float64.
 
-    NaN for a plane holding a NaN, which masks all its windings.
+    A row's dot is at the field's width: inf where a square or a row's sum
+    passes its range.
     """
     # BLAS's dot, at the field's width: 0.77 ms against np.mean(A.real**2 +
     # A.imag**2)'s 4.3 at 1080 x 1920 complex64 (Ryzen 3 4100, 2026-12-12).
-    power = np.array([np.vdot(plane, plane).real for plane in stack])
+    # One dot a row, the rows summed in float64: 1.66 ms against 2.11 for one
+    # np.vdot of the plane, relative error 1e-10 against its float32 sum's
+    # 2e-3, at 2160 x 3840 complex64, |A| uniform in [0, 255] (Apple M3 Max,
+    # numpy 2.2.6, 2026-12-13).
+    planes = np.ascontiguousarray(stack)
+    pairs = planes.view(planes.real.dtype)
+    return np.vecdot(pairs, pairs).sum(axis=-1, dtype=np.float64)
+
+
+def host_least(stack: np.ndarray, floor: float) -> np.ndarray:
+    """Return each plane's least mean intensity: floor x its mean |A|^2, float64.
+
+    NaN for a plane holding a NaN, which masks all its windings. A plane
+    whose complex64 squares or row sums overflow is summed again in
+    complex128.
+    """
+    power = plane_power(stack)
+    overflow = ~np.isfinite(power)
+    power[overflow] = plane_power(stack[overflow].astype(np.complex128))
     return floor * power / (stack.shape[-2] * stack.shape[-1])
 
 
