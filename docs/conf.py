@@ -88,6 +88,9 @@ exclude_patterns = ["_build", "auto_examples/*.ipynb"]
 html_theme = "sphinx_book_theme"
 html_title = f"PhaseUtils {version}"
 html_static_path = ["_static"]
+# The fork of a vortex in an off-axis hologram (assets/make_icon.py).
+html_logo = "_static/icon.svg"
+html_favicon = "_static/favicon.png"
 # Served from here, not a CDN: see _static/mathjax/VENDORED.md.
 mathjax_path = "mathjax/tex-mml-chtml.js"
 html_theme_options = {

@@ -1,4 +1,4 @@
-# PhaseUtils
+# <img src="assets/icon.png" alt="" width="48" align="center"> PhaseUtils
 *A selection of utilities to retrieve and process phase information of optical fields*
 
 ## Installation
