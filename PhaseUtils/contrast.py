@@ -500,7 +500,7 @@ def im_osc_fast(
         center = (image[0] // 4, image[1] // 4)
     im_fft = _real_spectrum(im)
     where = kernels.band(image, center, radius, decimated=False)
-    field, _ = kernels.field(im_fft, where, centre=len(im.shape) == 2)
+    field = kernels.field(im_fft, where, centre=len(im.shape) == 2)
     if cont:
         cont_size = int((np.sqrt(2) - 1) * radius)
         return _continuous(im_fft, image, cont_size), field
@@ -555,7 +555,7 @@ def im_osc_fast_t(
     image = tuple(im.shape[-2:])
     where = _decimated_band(image, radius, center)
     im_fft = _real_spectrum(im)
-    field, _ = kernels.field(im_fft, where, centre=len(im.shape) == 2)
+    field = kernels.field(im_fft, where, centre=len(im.shape) == 2)
     if cont:
         radius = int(np.sqrt(where.limit))
         cont_size = int((np.sqrt(2) - 1) * radius)
@@ -568,14 +568,24 @@ def carrier_offset(
     radius: int = 0,
     center: tuple[int, int] | None = None,
     pitch: float = 1.0,
+    rest=None,
 ) -> Any:
     """Return the wavevector of the field about the fixed carrier, (kx, ky).
 
-    The centroid of ``|rfft2(im)|`` over im_osc_fast_t's band (the open disk of
-    `radius` bins about `center`), minus `center`, in rad per unit of
-    `pitch`: kx = 2 pi d_col / (Nx pitch) along columns, ky = 2 pi d_row /
-    (Ny pitch) along rows. A probe tilted by (kx, ky) off the reference's
-    carrier gives (kx, ky), clipped to the band.
+    Without `rest`: the centroid of ``|rfft2(im)|`` over im_osc_fast_t's band
+    (the open disk of `radius` bins about `center`), minus `center`. A probe
+    tilted by (kx, ky) off the reference's carrier gives (kx, ky), clipped to
+    the band.
+
+    With `rest`, an interferogram taken at rest: the rigid shift of the
+    band's power ``|D|^2`` from rest's, the tilt from rest. The peak of their
+    circular cross-correlation, refined on each axis by the parabola through
+    it and its two neighbours. Exact for a band power that translates
+    rigidly by whole bins; insensitive to a part that stays put (a static
+    floor) only as far as that part is small against the moving disc.
+
+    Both in rad per unit of `pitch`: kx = 2 pi d_col / (Nx pitch) along
+    columns, ky = 2 pi d_row / (Ny pitch) along rows.
 
     Args:
         im (Any): Interferogram, shape (..., Ny, Nx), numpy, cupy or MLX.
@@ -583,15 +593,40 @@ def carrier_offset(
         center (tuple, optional): As im_osc_fast_t. Defaults to None.
         pitch (float, optional): The camera's pixel pitch (m: rad/m out).
             Defaults to 1.
+        rest (Any, optional): The interferogram at rest, (Ny, Nx), any
+            backend, or None for the centroid. Defaults to None.
 
     Returns:
         Any: (..., 2) (kx, ky) of im's backend: float64 on numpy, float32 on
             a device.
+
+    Raises:
+        ValueError: If rest is not (Ny, Nx).
     """
     image = tuple(im.shape[-2:])
     where = _decimated_band(image, radius, center)
     band_spectrum = kernels.demodulate(_real_spectrum(im), where)
-    return kernels.wavevector(kernels.moments(band_spectrum), image, pitch)
+    reference = None
+    if rest is not None:
+        reference = _rest_power(_like(rest, backend_of(band_spectrum)), where)
+    return kernels.wavevector(kernels.offset(band_spectrum, reference), image, pitch)
+
+
+def _like(A, found: Backend):
+    """Return A as an array of backend found, through the host if of another."""
+    A = _array(A)
+    source = backend_of(A)
+    if source is found:
+        return A
+    return kernels_of(found).from_host(kernels_of(source).to_host(A))
+
+
+def _rest_power(rest, where: kernels.Band):
+    """Return kernels.rest_power of a frame at rest's band, for kernels.offset."""
+    if tuple(rest.shape) != where.image:
+        raise ValueError(f"rest of shape {tuple(rest.shape)} for frames {where.image}")
+    else:
+        return kernels.rest_power(kernels.demodulate(_real_spectrum(rest), where))
 
 
 def reference_amplitude(intensity, floor: float = REFERENCE_FLOOR) -> Any:

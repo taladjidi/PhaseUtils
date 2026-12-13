@@ -52,6 +52,12 @@ SEED = 0
 # centroid's error in bins: measured max 2.6e-5 (numpy, MLX)
 TILT_BINS = (3.3, -2.6)
 TOL_TILT_BINS = 2e-4
+# the correlation of two band powers of _tilted_beam (waist N / 8, so
+# |spectrum|^2 ~ exp(-pi^2 b^2 / 32) in bins b) is exp(-(n - s)^2 /
+# CORRELATION_SCALE) at lag n for a shift s, in bins^2
+CORRELATION_SCALE = 64 / np.pi**2
+# the rigid shift against its closed form, in bins: measured max 9.7e-7 (MLX)
+TOL_RIGID_BINS = 1e-5
 # a camera pixel pitch (m), so that k is in rad/m
 PITCH = 3.45e-6
 # im_osc detects the fringe peak from the spectrum gradient; on this noise-free
@@ -268,6 +274,40 @@ def test_carrier_offset_of_tilted_beam(backend, shape):
     # closed form: kx = 2 pi bx / (Nx pitch), ky = 2 pi by / (Ny pitch)
     bins = k * np.array([shape[1], shape[0]]) * PITCH / (2 * np.pi)
     np.testing.assert_allclose(bins, TILT_BINS, atol=TOL_TILT_BINS)
+
+
+def _parabola_peak(shift: float) -> float:
+    """The parabola's vertex through the three samples about the peak of a
+    Gaussian correlation exp(-(n - shift)^2 / CORRELATION_SCALE)."""
+    peak = np.round(shift)
+    before, top, after = np.exp(
+        -((peak + np.array([-1, 0, 1]) - shift) ** 2) / CORRELATION_SCALE
+    )
+    return peak + 0.5 * (before - after) / (before - 2 * top + after)
+
+
+@pytest.mark.parametrize("shape", SHAPES_FAST)
+def test_carrier_offset_rigid_shift_from_rest(backend, shape):
+    # a stack: the tilted beam, and the beam at rest itself; rest on the host
+    frames = np.stack([_tilted_beam(shape, TILT_BINS), _tilted_beam(shape, (0, 0))])
+    rest = frames[1]
+    carrier = (shape[0] // 4, shape[1] // 4)
+    k = host(
+        contrast.carrier_offset(
+            on_backend(backend, frames), center=carrier, pitch=PITCH, rest=rest
+        )
+    )
+    assert k.shape == (2, 2)
+    # the same conversion as the centroid's: kx = 2 pi bx / (Nx pitch), ...
+    bins = k * np.array([shape[1], shape[0]]) * PITCH / (2 * np.pi)
+    expected = [[_parabola_peak(TILT_BINS[0]), _parabola_peak(TILT_BINS[1])], [0, 0]]
+    np.testing.assert_allclose(bins, expected, atol=TOL_RIGID_BINS)
+
+
+def test_carrier_offset_rejects_another_rest_shape():
+    im = _tilted_beam(SHAPES_FAST[0], TILT_BINS)
+    with pytest.raises(ValueError):
+        contrast.carrier_offset(im, rest=im[:, 1:])
 
 
 def test_reference_amplitude(backend):

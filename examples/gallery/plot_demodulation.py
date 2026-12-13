@@ -106,6 +106,15 @@ print(f"carrier_offset: {measured}, tilt: {k_tilt} rad/px")
 assert np.allclose(measured, k_tilt, rtol=WAVEVECTOR_TOLERANCE, atol=0)
 
 # %%
+# Against the same probe untilted, taken at rest, ``rest`` gives the rigid
+# shift of the band's power instead: the tilt from rest. The tilt is a whole
+# number of bins, so the parabola's vertex is exact.
+at_rest = interferogram(probe(x, y, np.zeros(2)), wavevector(CARRIER, SHAPE), x, y)
+rigid = np.asarray(contrast.carrier_offset(image, rest=at_rest.astype(np.float32)))
+print(f"rigid shift from rest: {rigid}, tilt: {k_tilt} rad/px")
+assert np.allclose(rigid, k_tilt, rtol=WAVEVECTOR_TOLERANCE, atol=0)
+
+# %%
 # The figure: the spectrum with its band, and the recovered phase.
 spectrum = np.log10(np.abs(np.fft.rfft2(image)) + 1)
 fig, ax = plt.subplots(1, 3, figsize=(12, 4), layout="constrained")

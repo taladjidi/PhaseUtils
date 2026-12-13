@@ -93,6 +93,29 @@ into the band, and a spectrum the band's edge clips on one side only. A vortex
 has a $1/k^2$ tail, which the edge clips, so its centroid is pulled towards
 the carrier: by 0.6 % in {doc}`/auto_examples/plot_live`.
 
+Given an interferogram taken at rest, whose band is $D_0$, `carrier_offset`'s
+`rest` returns instead the tilt from rest: the rigid shift
+$\mathbf s = (s_u, s_v)$ of the band power $P = |D|^2$ from $P_0 = |D_0|^2$.
+It is the maximum of their circular cross-correlation on the band's grid,
+
+$$
+C(\Delta u, \Delta v) = \sum_{u,v} P(u + \Delta u, v + \Delta v)\,P_0(u, v),
+\qquad
+s_v = \Delta v^\star + \frac{C_{-1} - C_{+1}}{2\,(C_{-1} - 2 C_0 + C_{+1})},
+$$
+
+where $\Delta v^\star$ is the integer lag of the largest $C$ and $C_{0,\pm1}$
+are $C$ there and one bin either side along $v$; $s_u$ likewise along $u$.
+Then $k_x = 2\pi s_v / (N_x p)$ and $k_y = 2\pi s_u / (N_y p)$, as for the
+centroid. It is exact for a rigid translation of the spectrum,
+$P(u, v) = P_0(u - s_u, v - s_v)$, by whole bins: $C$ is symmetric about
+its peak and the parabola's vertex is the peak. Between bins the parabola
+reads a Gaussian correlation $e^{-(n - s)^2/(2\sigma^2)}$ off by a fraction
+of a bin that shrinks as $\sigma$ grows: 0.015 bin at a shift of 3.3 bins
+for $\sigma = 1.8$ bins (the tests' beam). A part of $P$ that does not move, a static floor, adds
+its own correlation, peaked at no shift: the rigid shift is insensitive to it
+only as far as the floor is small against the disc.
+
 ## Contrast
 
 The low-pass part $|E_\mathrm{ref}|^2 + |E|^2$ is the disk of radius

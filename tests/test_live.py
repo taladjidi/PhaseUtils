@@ -17,6 +17,7 @@ from test_contrast import (
     _interferogram,
     _overlap,
     _scan_08301817,
+    _tilted_beam,
 )
 
 from PhaseUtils import contrast
@@ -32,6 +33,8 @@ SLOTS = 3
 ROW_PADDING = 32
 # a pixel pitch (m)
 PITCH = 3.45e-6
+# slot s's beam is tilted by s TILT_STEP (column, row) bins off the carrier
+TILT_STEP = (1.6, -0.9)
 
 
 def _ring_buffer(shape: tuple[int, int] = SHAPE) -> np.ndarray:
@@ -106,12 +109,49 @@ def test_live_field_is_im_osc_fast_t(backend):
         live.close()
 
 
-def test_live_divides_by_the_reference(backend):
-    buffer = _ring_buffer()
+def _reference_amplitude() -> np.ndarray:
+    """A smooth A_ref of SHAPE, between 0.5 and 1.5, float32."""
     rows, cols = SHAPE
     y, x = np.mgrid[:rows, :cols]
     amplitude = 1 + 0.5 * np.cos(2 * np.pi * x / cols) * np.cos(2 * np.pi * y / rows)
-    amplitude = amplitude.astype(np.float32)
+    return amplitude.astype(np.float32)
+
+
+def test_live_rigid_shift_from_rest(backend):
+    rows, cols = SHAPE
+    memory = np.zeros((SLOTS, rows, cols + ROW_PADDING), dtype=np.uint16)
+    buffer = memory[..., :cols]
+    for slot in range(SLOTS):
+        tilt = (slot * TILT_STEP[0], slot * TILT_STEP[1])
+        buffer[slot] = np.round(COUNTS * _tilted_beam(SHAPE, tilt)).astype(np.uint16)
+    amplitude = _reference_amplitude()
+    inverse = (1 / amplitude).astype(np.float32)
+    live = _live(backend, buffer, reference=amplitude, rest=buffer[0].copy())
+    try:
+        got = [
+            host(live(slot, Stage.FIELD, wavevector=True).wavevector)
+            for slot in range(SLOTS)
+        ]
+    finally:
+        live.close()
+    rest = buffer[0].astype(np.float32) * inverse
+    for slot in range(SLOTS):
+        k = contrast.carrier_offset(
+            on_backend(backend, buffer[slot].astype(np.float32) * inverse),
+            radius=rows // 4,
+            center=(rows // 4, cols // 4),
+            pitch=PITCH,
+            rest=on_backend(backend, rest),
+        )
+        np.testing.assert_allclose(got[slot], host(k), rtol=1e-6)
+    with pytest.raises(ValueError):
+        _live(backend, buffer, rest=buffer[0, :, 1:])
+
+
+def test_live_divides_by_the_reference(backend):
+    buffer = _ring_buffer()
+    rows, cols = SHAPE
+    amplitude = _reference_amplitude()
     live = _live(backend, buffer, reference=amplitude)
     try:
         field = host(live(1, Stage.FIELD).field)

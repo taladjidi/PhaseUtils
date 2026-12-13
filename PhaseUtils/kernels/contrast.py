@@ -12,11 +12,15 @@ An off-axis interferogram ``I = |E_ref exp(-i k_c.r) + E|^2`` holds the field
 * ``demodulate(F, band)``: the band about the carrier, moved to frequency 0
   and laid out for an inverse DFT on the output grid (``Band``);
 * ``moments(D)``: per plane, ``sum |D|``, ``sum |D| du``, ``sum |D| dv``;
+* ``offset(D, rest)``: the band's offset from the carrier in bins, the
+  centroid of ``|D|`` or, given a frame at rest's ``rest_power``, the
+  rigid shift of ``|D|^2`` from it (``rigid_shift``);
+* ``band_field(D, centre)``: the inverse DFT, centred if asked;
 * ``centred(field)``: each plane times ``exp(-i arg)`` of its centre value;
 * ``angle(field)``: the phase, float32.
 
-``field(F, band, centre, with_moments)`` composes demodulate, moments and the
-inverse DFT; PhaseUtils/contrast.py and PhaseUtils/live.py call it. The CPU
+``field(F, band, centre)`` composes demodulate and band_field;
+PhaseUtils/contrast.py calls it, PhaseUtils/live.py the steps. The CPU
 runs native/cpu/contrast.cpp; CUDA and Metal run shared_source/contrast.h
 through ``launch``, and the backend's ``xp`` for the reductions and the
 rotation. Nothing here imports a device library.
@@ -43,6 +47,9 @@ BAND_WORDS = 8
 MOMENTS = 3
 # Elements a device launch takes at most: its flat index is an int.
 MOST_ELEMENTS = 2**31 - 1
+# The vertex of the parabola through (-1, a), (0, b), (1, d) is
+# PARABOLA_HALF (a - d) / (a - 2 b + d).
+PARABOLA_HALF = 0.5
 
 
 class Band(NamedTuple):
@@ -408,43 +415,194 @@ def angle(field):
             return out
 
 
-def field(spectrum, where: Band, centre: bool, with_moments: bool = False) -> tuple:
-    """Return the field of an rfft2 spectrum's band, and the band's moments.
+def field(spectrum, where: Band, centre: bool):
+    """Return the field of an rfft2 spectrum's band: demodulate, then band_field.
 
     Args:
         spectrum (Any): ``(..., *where.spectrum)`` complex64 rfft2 spectrum.
         where (Band): The band and the field's grid.
         centre (bool): Whether each plane is rotated to a real centre value.
-        with_moments (bool): Whether the band's moments are computed.
 
     Returns:
-        tuple: The ``(..., *where.out)`` complex64 field, and moments'
-            ``(..., 3)`` sums or None.
+        Any: The ``(..., *where.out)`` complex64 field.
     """
-    band_spectrum = demodulate(spectrum, where)
-    sums = moments(band_spectrum) if with_moments else None
-    out = ifft2(band_spectrum, overwrite=True)
-    if centre:
-        out = centred(out)
-    return out, sums
+    return band_field(demodulate(spectrum, where), centre)
 
 
-def wavevector(sums, image: tuple[int, int], pitch: float):
-    """Return (kx, ky) in rad per unit of pitch from a band's moments.
-
-    kx = 2 pi (sum |D| dv / sum |D|) / (Nx pitch), ky likewise along rows.
+def band_field(band_spectrum, centre: bool):
+    """Return the field of a band (demodulate's output), overwriting it on the CPU.
 
     Args:
-        sums (Any): ``(..., 3)`` moments (moments).
+        band_spectrum (Any): ``(..., rows, cols)`` complex64, demodulate's output.
+        centre (bool): Whether each plane is rotated to a real centre value.
+
+    Returns:
+        Any: Its inverse DFT, ``(..., rows, cols)`` complex64.
+    """
+    out = ifft2(band_spectrum, overwrite=True)
+    return centred(out) if centre else out
+
+
+def offset(band_spectrum, rest=None):
+    """Return the band's offset from the carrier, ``(..., 2)`` (column, row) bins.
+
+    Args:
+        band_spectrum (Any): ``(..., rows, cols)`` complex64, demodulate's output.
+        rest (Any): rest_power of the band of a frame at rest, or None.
+
+    Returns:
+        Any: With rest, rigid_shift: the shift of the band power from rest's.
+            Without, centroid: the centroid of ``|D|``. float64 on the CPU,
+            float32 on a device.
+    """
+    if rest is None:
+        return centroid(moments(band_spectrum))
+    return rigid_shift(band_spectrum, rest)
+
+
+def centroid(sums):
+    """Return ``(..., 2)`` (column, row) centroids in bins from moments' sums."""
+    _, dev = backend(sums)
+    return dev.xp.stack(
+        [sums[..., 2] / sums[..., 0], sums[..., 1] / sums[..., 0]], axis=-1
+    )
+
+
+def band_power(band_spectrum):
+    """Return ``|D|^2`` of a complex64 band, float32."""
+    found, dev = backend(band_spectrum)
+    match found:
+        case Backend.CPU:
+            # one pass over (re, im) pairs: faster than real * real + imag * imag
+            pairs = np.ascontiguousarray(band_spectrum, dtype=np.complex64)
+            squares = np.square(pairs.view(np.float32))
+            return squares[..., 0::2] + squares[..., 1::2]
+        case _:
+            real, imag = dev.xp.real(band_spectrum), dev.xp.imag(band_spectrum)
+            return real * real + imag * imag
+
+
+def power_spectrum(band_spectrum):
+    """Return the rfft2 of band_power, complex64: what rigid_shift correlates."""
+    return rfft2(band_power(band_spectrum))
+
+
+def rest_power(band_spectrum):
+    """Return rigid_shift's rest: a frame at rest's conj(power_spectrum) over its sum.
+
+    Divided by ``sum |D_0|^2`` (its bin 0) so that the correlation of a
+    frame's band power with it stays within float32's range; 1 where that
+    sum is 0.
+
+    Args:
+        band_spectrum (Any): ``(rows, cols)`` complex64, demodulate's output
+            for the frame at rest.
+
+    Returns:
+        Any: ``(rows, cols // 2 + 1)`` complex64.
+    """
+    _, dev = backend(band_spectrum)
+    xp = dev.xp
+    spectrum = power_spectrum(band_spectrum)
+    total = xp.real(spectrum[..., :1, :1])
+    return xp.conj(spectrum) / xp.where(total > 0, total, 1)
+
+
+def rigid_shift(band_spectrum, rest):
+    """Return the shift of each plane's band power from rest's, ``(..., 2)`` bins.
+
+    The peak of the circular cross-correlation
+    ``irfft2(power_spectrum(D) rest)``, refined on each axis by the parabola
+    through the peak and its two neighbours (correlation_peak).
+
+    Args:
+        band_spectrum (Any): ``(..., rows, cols)`` complex64, demodulate's output.
+        rest (Any): rest_power of the band of a frame at rest, of the same
+            backend.
+
+    Returns:
+        Any: (column, row) shift in bins: float64 on the CPU, float32 on a device.
+    """
+    product = power_spectrum(band_spectrum) * rest
+    return correlation_peak(irfft2(product, tuple(band_spectrum.shape[-2:])))
+
+
+def correlation_peak(correlation):
+    """Return each plane's maximum, ``(..., 2)`` (column, row), sub-bin and signed.
+
+    The integer maximum plus, on each axis, the vertex of the parabola through
+    it and its two neighbours (circularly); a lag past half the axis is
+    negative.
+
+    Args:
+        correlation (Any): ``(..., rows, cols)`` real circular correlation.
+
+    Returns:
+        Any: float64 on the CPU, float32 on a device.
+    """
+    found, dev = backend(correlation)
+    xp = dev.xp
+    rows, cols = correlation.shape[-2:]
+    flat = correlation.reshape(*correlation.shape[:-2], rows * cols)
+    top = xp.argmax(flat, axis=-1)
+    row, col = top // cols, top % cols
+    up, down = (row + rows - 1) % rows, (row + 1) % rows
+    left, right = (col + cols - 1) % cols, (col + 1) % cols
+    index = xp.stack(
+        [
+            top,
+            up * cols + col,
+            down * cols + col,
+            row * cols + left,
+            row * cols + right,
+        ],
+        axis=-1,
+    )
+    values = xp.take_along_axis(flat, index, axis=-1)
+    if found is Backend.CPU:
+        values = values.astype(np.float64)
+    peak = values[..., 0]
+    column = col + vertex(values[..., 3], peak, values[..., 4])
+    line = row + vertex(values[..., 1], peak, values[..., 2])
+    return xp.stack(
+        [
+            xp.where(column > cols / 2, column - cols, column),
+            xp.where(line > rows / 2, line - rows, line),
+        ],
+        axis=-1,
+    )
+
+
+def vertex(before, peak, after):
+    """Return the vertex of the parabola through (-1, before), (0, peak), (1, after).
+
+    ``(before - after) / (2 (before - 2 peak + after))``; 0 where the three
+    are on a line (no curvature).
+    """
+    _, dev = backend(peak)
+    xp = dev.xp
+    curvature = before - (peak + peak) + after
+    flat = curvature == 0
+    return xp.where(
+        flat, 0, PARABOLA_HALF * (before - after) / xp.where(flat, 1, curvature)
+    )
+
+
+def wavevector(bins, image: tuple[int, int], pitch: float):
+    """Return (kx, ky) in rad per unit of pitch from an offset in bins.
+
+    kx = 2 pi d_col / (Nx pitch), ky = 2 pi d_row / (Ny pitch).
+
+    Args:
+        bins (Any): ``(..., 2)`` (column, row) offset in bins (offset).
         image (tuple): (Ny, Nx) of the interferogram.
         pitch (float): The camera's pixel pitch.
 
     Returns:
-        Any: ``(..., 2)`` (kx, ky), of sums' backend and dtype.
+        Any: ``(..., 2)`` (kx, ky), of bins' backend and dtype.
     """
-    _, dev = backend(sums)
-    xp = dev.xp
+    _, dev = backend(bins)
     two_pi = 2 * np.pi
-    kx = two_pi * sums[..., 2] / sums[..., 0] / (image[1] * pitch)
-    ky = two_pi * sums[..., 1] / sums[..., 0] / (image[0] * pitch)
-    return xp.stack([kx, ky], axis=-1)
+    kx = two_pi * bins[..., 0] / (image[1] * pitch)
+    ky = two_pi * bins[..., 1] / (image[0] * pitch)
+    return dev.xp.stack([kx, ky], axis=-1)

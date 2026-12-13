@@ -104,7 +104,8 @@ class Frame(NamedTuple):
         field (Any): (Ny // 2, Nx // 2) complex64 field conj(E_ref) E.
         phase (Any): Its argument, float32.
         wavevector (Any): (2,) (kx, ky) of contrast.carrier_offset, in rad
-            per unit of pitch, or None if not asked for.
+            per unit of pitch: the rigid shift from Live's rest frame if it
+            has one, else the centroid; None if not asked for.
         velocity (Any): velocity.velocity(phase, dx=2 pitch).
         vortices (Any): vortices.detect_vortices of the field.
         clusters (Any): vortices.classify_vortices of the vortices.
@@ -116,6 +117,17 @@ class Frame(NamedTuple):
     velocity: Any = None
     vortices: Any = None
     clusters: Any = None
+
+
+def host_frame(frame, ring: Ring, name: str) -> np.ndarray:
+    """Return a (rows, cols) frame of any backend as numpy, or raise ValueError."""
+    host = kernels_of(kernels.backend(frame)[0]).to_host(frame)
+    if host.shape != (ring.rows, ring.cols):
+        raise ValueError(
+            f"{name} of shape {host.shape} for frames of shape {(ring.rows, ring.cols)}"
+        )
+    else:
+        return host
 
 
 def evaluate(value) -> None:
@@ -144,6 +156,7 @@ class Live:
         center: tuple[int, int],
         radius: int,
         reference=None,
+        rest=None,
         pitch: float = 1.0,
         smoothing: float = 1.0,
         floor: float = 0.1,
@@ -158,6 +171,10 @@ class Live:
             radius (int): Radius in bins of the band about the carrier.
             reference (Any): The reference arm's amplitude A_ref (Ny, Nx)
                 (contrast.reference_amplitude), dividing every frame, or None.
+            rest (Any): A frame at rest (Ny, Nx), any backend, divided by the
+                reference as the frames: the wavevector is then the rigid
+                shift from it (contrast.carrier_offset's rest), else the
+                centroid.
             pitch (float): The camera's pixel pitch: field cells are 2 pitch.
             smoothing (float): detect_vortices' smoothing, in the unit of pitch
                 (m for pitch in m).
@@ -173,17 +190,26 @@ class Live:
         self.floor = floor
         self.inverse = None
         if reference is not None:
-            amplitude = kernels_of(kernels.backend(reference)[0]).to_host(reference)
-            if amplitude.shape != (ring.rows, ring.cols):
-                raise ValueError(
-                    f"reference of shape {amplitude.shape} for frames of "
-                    f"shape {(ring.rows, ring.cols)}"
-                )
+            amplitude = host_frame(reference, ring, "reference")
             inverse = (1 / amplitude).astype(np.float32)
             self.inverse = self.dev.from_host(np.ascontiguousarray(inverse))
+        self.rest = None
+        if rest is not None:
+            self.rest = self.rest_power(host_frame(rest, ring, "rest"))
         self.uploads = None
         if backend is Backend.CUDA:
             self.uploads = Uploads(ring)
+
+    def rest_power(self, frame: np.ndarray):
+        """Return a frame at rest's kernels.rest_power, for kernels.offset."""
+        real = kernels.real_frame(
+            self.dev.from_host(np.ascontiguousarray(frame)), self.inverse
+        )
+        spectrum = kernels.rfft2(real)
+        power = kernels.rest_power(kernels.demodulate(spectrum, self.band))
+        if self.backend is Backend.METAL:
+            evaluate(power)
+        return power
 
     def load(self, slot: int):
         """Return slot's frame on the backend: a view on the CPU and Metal,
@@ -207,7 +233,8 @@ class Live:
         Args:
             frame (Any): A frame of load.
             stage (Stage): The last stage computed.
-            wavevector (bool): Whether the carrier offset is computed too.
+            wavevector (bool): Whether the carrier offset is computed too:
+                the rigid shift from rest if Live has one, else the centroid.
 
         Returns:
             Frame: The results, None past stage.
@@ -226,13 +253,12 @@ class Live:
             self.uploads.consumed(frame)
         if stage < Stage.FIELD:
             return Frame()
-        spectrum = kernels.rfft2(real)
-        field, sums = kernels.field(
-            spectrum, self.band, centre=True, with_moments=wavevector
-        )
+        band_spectrum = kernels.demodulate(kernels.rfft2(real), self.band)
         offset = None
         if wavevector:
-            offset = kernels.wavevector(sums, self.band.image, self.pitch)
+            bins = kernels.offset(band_spectrum, self.rest)
+            offset = kernels.wavevector(bins, self.band.image, self.pitch)
+        field = kernels.band_field(band_spectrum, centre=True)
         results = Frame(field=field, wavevector=offset)
         if stage < Stage.PHASE:
             return results
