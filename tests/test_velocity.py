@@ -3,14 +3,17 @@ profiles, velocity, energies, drag force and the correlation / Bessel chain."""
 
 import numpy as np
 import pytest
+from conftest import BACKEND_OF
 from scipy import fft
 from velocity_backends import SUM_TOLERANCE, host, library, on
 
 from PhaseUtils import velocity
+from PhaseUtils.kernels import Backend, kernels_of
 from PhaseUtils.kernels import velocity as flow
 
 PROFILE_SIZES = (4, 5, 64, 65)  # pixels, even and odd
 
+UNIT_SPACING = 1.0  # unit of length per pixel
 VELOCITY_GRID = 64  # pixels
 PIXEL_SIZES = (0.5, 1.0, 2.0)  # unit of length per pixel
 # relative; velocity() stores float32: 2.7e-6 measured on 2026-12-12 for
@@ -302,7 +305,7 @@ def test_bessel_reduce_past_an_int32_lag(backend):
     corr[0, INT32_LAG] = 1
     k = WAVENUMBERS
     expected = k / (2 * np.pi)
-    got = host(velocity.bessel_reduce(k, on(corr, backend), 1.0))
+    got = host(velocity.bessel_reduce(k, on(corr, backend), UNIT_SPACING))
     assert np.allclose(got, expected, rtol=SUM_TOLERANCE[backend])
 
 
@@ -315,11 +318,26 @@ def test_device_kernels_refuse_int32_overflows():
         flow.longitudinal(spectrum, cols)
     corr = mx.zeros(CORRELATION_PAST_INT32, mx.float32)
     with pytest.raises(ValueError, match="the correlation"):
-        velocity.bessel_reduce(WAVENUMBERS, corr, 1.0)
+        velocity.bessel_reduce(WAVENUMBERS, corr, UNIT_SPACING)
     corr = mx.zeros(CHUNKED_CORRELATION, mx.float32)
     k = np.ones(CHUNKED_WAVENUMBERS)
     with pytest.raises(ValueError, match="wavenumbers times chunks"):
-        velocity.bessel_reduce(k, corr, 1.0)
+        velocity.bessel_reduce(k, corr, UNIT_SPACING)
+
+
+def _no_launch(*args, **kwargs):
+    raise AssertionError("launched before the size guard")
+
+
+def test_bessel_sum_guard_runs_before_any_launch(backend, monkeypatch):
+    if backend == "numpy":
+        pytest.skip("device kernels only")
+    dev = kernels_of(Backend(BACKEND_OF[backend]))
+    monkeypatch.setattr(dev, "launch", _no_launch)
+    corr = on(np.zeros((1, 1)), backend)
+    k = np.ones(CHUNKED_WAVENUMBERS)
+    with pytest.raises(ValueError, match="wavenumbers times chunks"):
+        flow.device_bessel_sum(dev, corr, CHUNKED_CORRELATION, UNIT_SPACING, k)
 
 
 @pytest.mark.parametrize("shape", CORRELATION_SHAPES)
@@ -344,6 +362,8 @@ def test_ck_takes_device_vortices(backend):
 
 
 SMOOTH_SHAPE = (48, 80)  # pixels, (rows, columns)
+SMOOTH_SPACING = 0.5  # unit of length per pixel, the SMOOTH_SHAPE tests
+RECTANGLE_SEED = 3  # seed of the rectangle test's random image
 SMOOTH_AMPLITUDE = 1.7  # uniform |psi|
 SMOOTH_K = np.linspace(0.2, 2.0, 12)  # rad/m
 # relative to the spectrum's peak, float32 round-off: measured on 2026-12-12
@@ -369,7 +389,7 @@ def smooth_phase(shape):
 
 
 def test_kinetic_spectrum_of_uniform_amplitude(backend):
-    d = 0.5
+    d = SMOOTH_SPACING
     phi = smooth_phase(SMOOTH_SHAPE)
     psi = SMOOTH_AMPLITUDE * np.exp(1j * phi)
     got = host(velocity.kinetic_spectrum(SMOOTH_K, on(psi, backend), d))
@@ -381,39 +401,38 @@ def test_kinetic_spectrum_of_uniform_amplitude(backend):
 
 def test_kinetic_spectrum_refuses_a_real_array():
     with pytest.raises(TypeError, match="complex field"):
-        velocity.kinetic_spectrum(SMOOTH_K, np.ones(SMOOTH_SHAPE), 1.0)
+        velocity.kinetic_spectrum(SMOOTH_K, np.ones(SMOOTH_SHAPE), UNIT_SPACING)
 
 
 def test_comp_incomp_spectrum_of_a_gradient_flow(backend):
-    d = 0.5
+    d = SMOOTH_SPACING
     psi = np.exp(1j * smooth_phase(SMOOTH_SHAPE))
     incomp, comp = velocity.comp_incomp_spectrum(SMOOTH_K, on(psi, backend), d)
     assert host(incomp).sum() / host(comp).sum() < GRADIENT_FLOW_LEAK
 
 
 def test_comp_incomp_spectrum_of_a_vortex(backend):
-    d = 0.5
+    d = SMOOTH_SPACING
     sy, sx = SMOOTH_SHAPE
-    y, x = np.indices(SMOOTH_SHAPE) - np.array([sy / 2 - 0.5, sx / 2 - 0.5])[
-        :, None, None
-    ]
+    y, x = (
+        np.indices(SMOOTH_SHAPE) - np.array([sy / 2 - 0.5, sx / 2 - 0.5])[:, None, None]
+    )
     psi = (x + 1j * y) / np.hypot(x, y).clip(min=1)  # |psi| = 1 outside the core
     incomp, comp = velocity.comp_incomp_spectrum(SMOOTH_K, on(psi, backend), d)
     ratio = host(comp).sum() / host(incomp).sum()
-    print(f"vortex comp / incomp = {ratio:.3e}")
     assert ratio < VORTEX_COMP_RATIO_BOUND
 
 
 def test_corr_spectra_are_normalised_at_r0(backend):
     psi = np.exp(1j * smooth_phase(SMOOTH_SHAPE))
-    g_i, g_c = velocity.corr_spectra(CORR_K, CORR_R, on(psi, backend), 0.5)
+    g_i, g_c = velocity.corr_spectra(CORR_K, CORR_R, on(psi, backend), SMOOTH_SPACING)
     assert host(g_i)[0] == pytest.approx(1)
     assert host(g_c)[0] == pytest.approx(1)
 
 
 @pytest.mark.parametrize("centre", [(30.4, 17.7), (0.0, 0.0), (79, 47)])
 def test_radial_profiles_of_a_rectangle(backend, centre):
-    image = np.random.default_rng(3).random(SMOOTH_SHAPE)
+    image = np.random.default_rng(RECTANGLE_SEED).random(SMOOTH_SHAPE)
     total = host(velocity.az_sum(on(image, backend), centre)).sum()
     assert total == pytest.approx(image.sum(), rel=SUM_TOLERANCE[backend])
     avg = host(velocity.az_avg(on(np.ones(SMOOTH_SHAPE), backend), centre))

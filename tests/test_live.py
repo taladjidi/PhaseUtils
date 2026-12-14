@@ -326,6 +326,25 @@ def test_uploads_refuse_a_processed_frame_again(backend):
         live.close()
 
 
+def test_uploads_refuse_a_stale_handle(backend):
+    if backend != "cupy":
+        pytest.skip("CUDA uploads only")
+    buffer = _ring_buffer()
+    live = _live(backend, buffer)
+    try:
+        a = live.load(0)
+        live.process(a)
+        b = live.load(1)
+        live.process(b)
+        c = live.load(2)
+        with pytest.raises(RuntimeError, match="stale"):
+            live.process(a)
+        out = live.process(c)
+    finally:
+        live.close()
+    _assert_live_field(out, buffer, 2)
+
+
 def _injected_failure(*args, **kwargs):
     raise RuntimeError("injected failure")
 
@@ -350,6 +369,8 @@ def test_uploads_release_a_buffer_whose_processing_failed(backend, monkeypatch):
             patch.setattr(contrast_kernels, "real_frame", _injected_failure)
             with pytest.raises(RuntimeError, match="injected failure"):
                 live.process(first)
+        with pytest.raises(RuntimeError, match="processing failed"):
+            live.process(first)
         live.load(1)
         out = live.process(live.load(2))
     finally:

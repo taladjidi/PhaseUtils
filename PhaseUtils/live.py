@@ -151,6 +151,8 @@ class Live:
 
     On CUDA, load the next slot before processing the current one: its
     upload runs on the copy stream while the current frame is computed.
+    Each CUDA load returns a new handle; one from an earlier load of the
+    same buffer is refused.
     """
 
     def __init__(
@@ -224,7 +226,8 @@ class Live:
 
     def load(self, slot: int):
         """Return slot's frame on the backend: a view on the CPU and Metal,
-        on CUDA a device buffer whose upload is queued on the copy stream."""
+        on CUDA a new view of a device buffer whose upload is queued on the
+        copy stream (a handle from an earlier load of that buffer is refused)."""
         match self.backend:
             case Backend.CPU:
                 return self.frames[slot]
@@ -257,8 +260,8 @@ class Live:
 
     def compute(self, frame, stage: Stage, wavevector: bool) -> Frame:
         """Return frame's results up to stage, possibly not yet evaluated."""
-        if self.uploads is not None and self.uploads.released(frame):
-            raise RuntimeError("frame was processed already: load its slot again")
+        if self.uploads is not None:
+            self.uploads.check(frame)
         try:
             if self.uploads is not None:
                 self.uploads.wait(frame)
@@ -326,10 +329,11 @@ class Uploads:
         for event in self.read:
             event.record()
         self.pending = [False] * UPLOAD_BUFFERS
+        self.issued = [None] * UPLOAD_BUFFERS
         self.next = 0
 
     def load(self, slot: int):
-        """Queue slot's upload into the next buffer; return the buffer."""
+        """Queue slot's upload into the next buffer; return a new view of the buffer, one per load."""
         if not 0 <= slot < self.ring.slots:
             raise IndexError(f"slot {slot} of a {self.ring.slots}-slot ring")
         else:
@@ -355,11 +359,20 @@ class Uploads:
             # only a queued upload holds the buffer: a failed one leaves it free
             self.pending[i] = True
             self.next = (i + 1) % UPLOAD_BUFFERS
-            return self.buffers[i]
+            handle = self.buffers[i].view()
+            self.issued[i] = handle
+            return handle
 
     def index(self, frame) -> int | None:
-        """Return the buffer frame is, or None for an array of the caller's."""
-        return next((i for i, b in enumerate(self.buffers) if b is frame), None)
+        """Return the buffer frame is a view of, or None for the caller's array."""
+        return next(
+            (
+                i
+                for i, b in enumerate(self.buffers)
+                if frame is b or getattr(frame, "base", None) is b
+            ),
+            None,
+        )
 
     def wait(self, frame) -> None:
         """Make the compute stream wait for frame's upload."""
@@ -367,10 +380,21 @@ class Uploads:
         if i is not None:
             self.cp.cuda.get_current_stream().wait_event(self.loaded[i])
 
-    def released(self, frame) -> bool:
-        """Return whether frame is an upload buffer already consumed."""
+    def check(self, frame) -> None:
+        """Raise if frame is an upload handle that is stale or already consumed."""
         i = self.index(frame)
-        return i is not None and not self.pending[i]
+        if i is None:
+            return
+        if frame is not self.issued[i]:
+            raise RuntimeError(
+                "frame is a stale upload: its buffer was loaded again since "
+                "(pass the value load returned last)"
+            )
+        if not self.pending[i]:
+            raise RuntimeError(
+                "frame was processed already, or its processing failed: "
+                "load its slot again"
+            )
 
     def consumed(self, frame) -> None:
         """Let the copy stream refill frame's buffer once the compute stream read it."""

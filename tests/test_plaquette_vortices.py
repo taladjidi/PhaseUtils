@@ -202,11 +202,16 @@ def test_a_nan_plane_is_masked(backend):
 # Planes for host_least, |A| uniform in [0, scale]: at 1e18 its squares reach
 # 1e36 and its 4096 sum (1.4e39) passes float32's 3.4e38, a 64-point row's
 # (6.4e37 at most) not; at 1e20 its squares pass it; at 255 over 1080 x 1920 a
-# float32 sum drifts by 3e-4 (Apple M3 Max, numpy 2.2.6).
-BRIGHT = {
+# float32 sum drifts by 3e-4 (Apple M3 Max, numpy 2.2.6); at 1e-25 the float32
+# squares underflow to 0.
+PLANES = {
     "sum": ((64, 64), 1e18),
     "square": ((64, 64), 1e20),
     "camera": ((1080, 1920), 255.0),
+    "underflow": ((64, 64), 1e-25),
+    # Its float32 total (~3e-38, uniform |A|) passes tiny while its cells underflow: 1.9% off
+    # float64 before the per-cell threshold.
+    "camera_underflow": ((1080, 1920), 2e-22),
 }
 # host_least's relative error against float64: float32 row dots summed in
 # float64, 1.2e-9 measured for "camera".
@@ -215,10 +220,10 @@ LEAST_RTOL = 1e-6
 LEAST_FLOOR = 0.5
 
 
-@pytest.mark.parametrize("which", BRIGHT)
-def test_the_least_intensity_is_float64_s(which):
+@pytest.mark.parametrize("which", PLANES)
+def test_the_least_intensity_matches_float64(which):
     """host_least of a complex64 plane whose float32 sum overflows or drifts is float64's."""
-    shape, scale = BRIGHT[which]
+    shape, scale = PLANES[which]
     rng = np.random.default_rng(2)
     phase = np.exp(2j * np.pi * rng.random(shape))
     A = (scale * rng.random(shape) * phase).astype(np.complex64)[None]
@@ -227,6 +232,28 @@ def test_the_least_intensity_is_float64_s(which):
     )
     got = vortices.host_least(A, LEAST_FLOOR)
     np.testing.assert_allclose(got, expected, rtol=LEAST_RTOL, atol=0)
+
+
+class CountingPlanePower:
+    """plane_power, counting its calls."""
+
+    def __init__(self):
+        self.calls = 0
+        self.real = vortices.plane_power
+
+    def __call__(self, stack):
+        self.calls += 1
+        return self.real(stack)
+
+
+def test_a_nan_plane_is_not_summed_again(monkeypatch):
+    """host_least leaves a NaN plane's NaN alone: plane_power runs once."""
+    counting = CountingPlanePower()
+    monkeypatch.setattr(vortices, "plane_power", counting)
+    A = np.ones((1, 8, 8), np.complex64)
+    A[0, 3, 3] = np.nan
+    assert np.isnan(vortices.host_least(A, LEAST_FLOOR)).all()
+    assert counting.calls == 1
 
 
 def mid_gap(sums):

@@ -558,7 +558,7 @@ def im_osc_fast_t(
             any size).
     """
     image = tuple(im.shape[-2:])
-    where = _decimated_band(image, radius, center)
+    where = kernels.checked_grid(_decimated_band(image, radius, center))
     im_fft = _real_spectrum(im)
     field = kernels.field(im_fft, where, centre=len(im.shape) == 2)
     if cont:
