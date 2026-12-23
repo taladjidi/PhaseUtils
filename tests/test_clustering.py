@@ -222,6 +222,21 @@ def test_one_cluster_through_barycenters():
     assert cluster_histogram(found.offsets)[0].tolist() == [0, 0, 0, 1]
 
 
+def test_a_diagonal_cluster_s_radius_is_euclidean():
+    vortices = np.array(
+        [[0, 0, 1], [6, 8, 1], [100, 100, -1], [101, 100, -1]], dtype=np.float64
+    )
+    found = classify(vortices)
+    assert [c.tolist() for c in groups(found.members, found.offsets)] == [
+        [0, 1],
+        [2, 3],
+    ]
+    barys = cluster_barycenters(vortices, found.members, found.offsets)
+    assert barys[0].tolist() == [3.0, 4.0]
+    radii = cluster_radii(vortices, found.members, found.offsets, barys)
+    assert radii.tolist() == [5.0, 0.5]
+
+
 NO_CLUSTER_FRAMES = {
     "empty": np.empty((0, 3), dtype=np.float64),
     "one_dipole": np.array([[0, 0, 1], [1, 0, -1]], dtype=np.float64),

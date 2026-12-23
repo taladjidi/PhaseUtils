@@ -15,6 +15,7 @@ very indices on tie sets too (the least indices pair first), and skewed
 frames cost the CPU's k-d trees about what uniform ones do.
 """
 
+import os
 from pathlib import Path
 
 import classify_reference
@@ -42,10 +43,9 @@ LATTICE = 6
 # Half-integer points of a 150-pixel square: ties at 22k vortices.
 WIDE_LATTICE = 300
 # A real field (Superfluidity simulation, (100, 1028, 1232) complex64), its
-# last frame's 9900 vortices; the test skips where it is absent.
-REAL_FIELD = Path(
-    "/Users/tangui/Documents/LKB/Superfluidity/simus/08301817/field_defect.npy"
-)
+# last frame's 9900 vortices; field_defect.npy in the directory this
+# environment variable names, and the test skips where it is unset or absent.
+REAL_FIELD_DIRECTORY = "PHASEUTILS_SCAN_08301817"
 REAL_FRAME = 99
 # Skewed sets: a few vortices of one sign among many of the other, or a
 # dense core (normal, sigma CORE pixels) with OUTLIERS at frame corners.
@@ -562,9 +562,13 @@ def test_near_ties_one_ulp_apart_are_told_apart(backend):
 
 def test_real_frame_is_the_tree_reference_s(backend):
     """A simulated fluid's vortices (detect_vortices, smoothing 1, floor 0)."""
-    if not REAL_FIELD.exists():
-        pytest.skip(f"{REAL_FIELD} is not on this machine")
-    field = np.load(REAL_FIELD, mmap_mode="r")
+    directory = os.environ.get(REAL_FIELD_DIRECTORY)
+    if directory is None:
+        pytest.skip(f"{REAL_FIELD_DIRECTORY} is not set")
+    path = Path(directory) / "field_defect.npy"
+    if not path.exists():
+        pytest.skip(f"{path} is not on this machine")
+    field = np.load(path, mmap_mode="r")
     found = detect_vortices(field[REAL_FRAME], smoothing=1.0, floor=0.0)
     positions = np.asarray(found.positions).reshape(-1, 2)
     charges = np.asarray(found.charges).ravel()

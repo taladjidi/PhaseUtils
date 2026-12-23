@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 
 from PhaseUtils.kernels import PACKAGES, kernels_of, vortices
-from PhaseUtils.vortices import Vortices, classify_vortices, detect_vortices
+from PhaseUtils.vortices import (
+    Vortices,
+    _box_half_widths,
+    classify_vortices,
+    detect_vortices,
+)
 
 WIDTHS = (np.complex64, np.complex128)
 # A beam of waist an eighth of the window, so that its edge is dark (e^-16),
@@ -269,6 +274,26 @@ def test_a_field_the_kernel_cannot_take_raises(field, error, match, backend):
         detect_vortices(kernels_of(PACKAGES[backend]).from_host(field))
 
 
+@pytest.mark.parametrize(
+    "spacing", [(1.0, -1.0), (0.0, 1.0), (np.nan, 1.0), (1.0, np.inf)]
+)
+def test_a_spacing_that_is_not_finite_and_positive_raises(spacing):
+    with pytest.raises(ValueError, match="spacing"):
+        detect_vortices(np.ones((4, 4), np.complex64), spacing=spacing)
+
+
+@pytest.mark.parametrize(
+    ("smoothing", "spacing", "half_widths"),
+    [
+        (4.0, (0.5, 2.0), (2, 8)),  # rows from dy, columns from dx
+        (0.1, (1.0, 1.0), (1, 1)),  # at least 1 cell
+        (1000.0, (1.0, 1.0), (32, 64)),  # at most half the plane's points
+    ],
+)
+def test_the_mask_box_is_smoothing_in_cells(smoothing, spacing, half_widths):
+    assert _box_half_widths((64, 128), smoothing, spacing) == half_widths
+
+
 def test_a_list_over_the_capacity_is_launched_again(backend):
     """A capacity of one: the second launch brings back all of them."""
     field, _, origin = imprinted_beam()
@@ -365,17 +390,24 @@ def test_a_vortex_across_the_seam_is_kept_only_when_periodic(charge, backend):
     assert (got.positions[:, 1] < SEAM_PLANE[0]).all()
 
 
+def place_rows(backend, found, corners, order):
+    """Return host_place or device_place of the rows, on SEAM_PLANE's unit grid."""
+    args = (order, *SEAM_PLANE, (1.0, 1.0), (0.0, 0.0))
+    if backend == "numpy":
+        return vortices.host_place(found, corners, *args)
+    dev = kernels_of(PACKAGES[backend])
+    pairs = dev.cast(corners, vortices.DEVICE_FIELD).view(dev.xp.float32)
+    return vortices.device_place(dev, found, pairs, *args)
+
+
 def place_one(backend, corners, plaquette):
-    """Return place of one row of charge 1, plaquette's, on SEAM_PLANE's unit grid."""
+    """Return the placement of one row of charge 1, plaquette's, on SEAM_PLANE's unit grid."""
     dev = kernels_of(PACKAGES[backend])
     found = dev.from_host(np.array([[0, plaquette, 1]], dtype=np.int32))
     order = dev.from_host(np.zeros(1, dtype=np.int32))
     width = np.complex128 if backend == "cupy" else np.complex64
     corners = dev.from_host(np.array(corners, dtype=width))
-    return held(
-        vortices.place(found, corners, order, *SEAM_PLANE, (1.0, 1.0), (0.0, 0.0)),
-        backend,
-    )
+    return held(place_rows(backend, found, corners, order), backend)
 
 
 def test_a_zero_on_the_far_edge_of_the_last_plaquette_wraps_to_the_first(backend):

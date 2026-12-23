@@ -27,7 +27,7 @@ from PhaseUtils.vortices import classify_vortices, detect_vortices
 
 # A 60 Hz camera's frame period (ms): the whole chain's budget
 BUDGET_MS = 1000 / 60
-# The slot -> decimated phase target (ms), design/native-build.md
+# The slot -> decimated phase target (ms): a quarter of the 16.7 ms budget
 PHASE_TARGET_MS = 4.0
 SLOTS = 4
 # padding pixels at each row's end, as a driver's aligned row stride
@@ -115,18 +115,34 @@ def process(live: Live, stage: Stage, wavevector: bool = False):
     return live.process(live.load(1), stage, wavevector)
 
 
+def rest_offset_ms(
+    backend: Backend, buffer: np.ndarray, options: dict, repeats: int
+) -> float:
+    """Time slot -> field and offset from the rest frame in slot 1.
+
+    Its own Live: call it with no other one open on the ring (CUDA would
+    page-lock it twice).
+    """
+    live = Live(Ring.of(buffer), backend, rest=buffer[1], **options)
+    try:
+        run = functools.partial(process, live, Stage.FIELD, True)
+        ms, _ = median_ms(backend, run, repeats)
+    finally:
+        live.close()
+    return ms
+
+
 def bench(backend: Backend, buffer: np.ndarray, repeats: int) -> list[tuple]:
     """Return (stage, ms, note) rows of one backend."""
     rows, cols = buffer.shape[1:]
-    live = Live(
-        Ring.of(buffer),
-        backend,
-        center=(rows // 4, cols // 4),
-        radius=min(rows, cols // 2 + 1) // 2,
-        pitch=PITCH,
-        smoothing=SMOOTHING,
-        floor=FLOOR,
-    )
+    options = {
+        "center": (rows // 4, cols // 4),
+        "radius": min(rows, cols // 2 + 1) // 2,
+        "pitch": PITCH,
+        "smoothing": SMOOTHING,
+        "floor": FLOOR,
+    }
+    live = Live(Ring.of(buffer), backend, **options)
     table = []
     try:
         load_ms, _ = median_ms(backend, functools.partial(load, live, 1), repeats)
@@ -136,6 +152,9 @@ def bench(backend: Backend, buffer: np.ndarray, repeats: int) -> list[tuple]:
             cumulative[stage], out = median_ms(backend, run, repeats)
         wave_ms, _ = median_ms(
             backend, functools.partial(process, live, Stage.FIELD, True), repeats
+        )
+        clusters_ms, _ = median_ms(
+            backend, functools.partial(process, live, Stage.CLUSTERS), repeats
         )
         table += [
             ("load slot", load_ms, ""),
@@ -174,6 +193,11 @@ def bench(backend: Backend, buffer: np.ndarray, repeats: int) -> list[tuple]:
         )
     finally:
         live.close()
+    rest_ms = rest_offset_ms(backend, buffer, options, repeats)
+    table += [
+        ("(+ offset from rest)", rest_ms - cumulative[Stage.FIELD], "not in total"),
+        ("slot -> clusters, one call", clusters_ms, "not in total"),
+    ]
     names = ["velocity", f"vortices ({len(found.charges)})", "clusters"]
     table += [
         (name, ms, note) for name, (ms, _, note) in zip(names, later, strict=True)

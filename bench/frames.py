@@ -13,8 +13,8 @@ import numpy as np
 
 # The live camera's frame (Ny, Nx), a 4K sensor.
 SHAPE = (2160, 3840)
-# Vortices wanted in the decimated (Ny / 2, Nx / 2) field: the live budget's
-# design/native-build.md
+# Vortices wanted in the decimated (Ny / 2, Nx / 2) field: about 22k
+# per frame is the lab's count
 VORTICES = 22_000
 # Mean count and fringe depth of a 12-bit camera (counts)
 OFFSET = 2048.0

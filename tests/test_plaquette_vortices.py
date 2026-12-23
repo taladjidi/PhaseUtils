@@ -98,7 +98,8 @@ def launch(
 ):
     """Return the kernel's count, and its rows and corners in numpy's order."""
     dev = kernels_of(PACKAGES[backend])
-    count, found, corners = vortices.plaquette_vortices(
+    count, found, corners = windings(
+        dev,
         dev.from_host(A),
         dev.from_host(np.asarray(least, dtype=np.float64)),
         *half,
@@ -110,6 +111,14 @@ def launch(
     found, corners = dev.to_host(found), dev.to_host(corners)
     order = np.lexsort((found[:, vortices.PLAQUETTE], found[:, vortices.PLANE]))
     return count, found[order], corners[order]
+
+
+def windings(dev, A, *args):
+    """Return host_list's or device_list's result, the corners complex."""
+    if dev is kernels_of(PACKAGES["numpy"]):
+        return vortices.host_list(A, *args)
+    count, found, pairs = vortices.device_list(dev, A, *args)
+    return count, found, pairs.view(dev.xp.complex64)
 
 
 def planes_of(A):
@@ -357,7 +366,8 @@ def test_a_real_field_is_refused(backend):
     """The kernel takes complex64 or complex128 only."""
     dev = kernels_of(PACKAGES[backend])
     with pytest.raises(TypeError, match="complex64 or complex128"):
-        vortices.plaquette_vortices(
+        windings(
+            dev,
             dev.from_host(np.zeros((4, 4), np.float32)),
             dev.from_host(np.zeros(1, np.float32)),
             1,

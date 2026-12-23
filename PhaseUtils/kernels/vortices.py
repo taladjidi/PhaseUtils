@@ -1,25 +1,27 @@
 """detect_vortices on every backend: the plaquette windings, then their places.
 
-``plaquette_vortices(A, least, half_rows, half_cols, capacity, periodic)``
-takes a stack of planes, A of shape ``(*planes, rows, cols)``, and finds each
+``host_list`` (numpy, libphaseutils_cpu) and ``device_list`` (cupy and MLX)
+take a stack of planes, A of shape ``(*planes, rows, cols)``, and find each
 plaquette whose field winds about 0: one item per plaquette, a winding kept
 where ``|A|^2`` averaged over a box of ``2 half_rows x 2 half_cols`` points
 about the plaquette reaches its plane's ``least``. Off a periodic plane the
 box is clipped to the plane and the plaquettes of the last row and column,
-whose corners wrap to the first, are skipped. It returns ``(count, found,
+whose corners wrap to the first, are skipped. They return ``(count, found,
 corners)``: the true number kept, the first ``min(count, capacity)`` rows of
 the ``(capacity, COLUMNS)`` int32 list, and each row's ``CORNERS`` field
-values, in the plaquette's path order, in no order; arrays of A's backend.
+values, in the plaquette's path order (float32 (re, im) pairs on a device), in
+no order; arrays of A's backend. ``host_place`` and ``device_place`` place the
+rows an order picks, each vortex at the zero of its plaquette's bilinear
+interpolant.
 
 ``detect(A, floor, half_rows, half_cols, periodic, capacity, spacing,
 origin)`` builds the planes' ``least`` from their mean intensity, runs the
 list (again, with room for every one, when the count passes the capacity),
-sorts it by plane and plaquette and places each vortex at the zero of its
-plaquette's bilinear interpolant: positions, charges and planes, arrays of A's
-backend. numpy runs libphaseutils_cpu (native/cpu/vortices.cpp) and sorts
-with numpy; cupy and MLX run shared_source/vortices.h's two kernels, in
-complex64, with one host sync (the count). From NLSE 2c34fb64
-NLSE/kernels/vortices.py.
+sorts it by plane and plaquette and places it: positions, charges and planes,
+arrays of A's backend. numpy runs libphaseutils_cpu
+(native/cpu/vortices.cpp) and sorts with numpy; cupy and MLX run
+shared_source/vortices.h's two kernels, in complex64, with one host sync (the
+count). From NLSE 2c34fb64 NLSE/kernels/vortices.py.
 
 Nothing here imports a device library; the CPU library is loaded on first use.
 """
@@ -166,7 +168,16 @@ def host_place(
     spacing: tuple[float, float],
     origin: tuple[float, float],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the positions, charges and planes of the list's rows, in order."""
+    """Return the positions, charges and planes of the list's rows, in order.
+
+    Each vortex is at the zero of its plaquette's bilinear interpolant: with
+    the corners z0 at (0, 0), z1 at (1, 0), z2 at (1, 1) and z3 at (0, 1) in
+    (u, v) = (column, row), ``z0 + B u + C v + D u v`` is 0 where ``P = z0 +
+    B u`` and ``Q = C + D u`` are parallel, a quadratic in u, and then at ``v
+    = -Re(P Q*) / |Q|^2``. Of its two roots, the one nearest the plaquette,
+    clipped to it; with neither finite, its centre. A far half wraps to the
+    first row or column. In binary64 on the CPU and CUDA, binary32 on Metal.
+    """
     n = len(order)
     order = np.ascontiguousarray(order, dtype=np.int32)
     grid = np.array([*origin, *spacing], dtype=np.float64)
@@ -197,7 +208,7 @@ def host_list(
     capacity: int,
     periodic: bool,
 ) -> tuple[int, np.ndarray, np.ndarray]:
-    """Return plaquette_vortices of a numpy field, run on libphaseutils_cpu's pool.
+    """Return the windings of a numpy field, run on libphaseutils_cpu's pool.
 
     Each task takes its slots in the list once per few hundred windings.
     """
@@ -249,7 +260,7 @@ def device_list(
     capacity: int,
     periodic: bool,
 ) -> tuple:
-    """Return plaquette_vortices of a device field, its corners as float pairs.
+    """Return the windings of a device field, its corners as float pairs.
 
     One launch of vortex_plaquette, one thread a plaquette; the count comes
     back to the host (one sync).
@@ -286,44 +297,6 @@ def device_list(
         found[: kept * COLUMNS].reshape(kept, COLUMNS),
         corners[: kept * 2 * CORNERS].reshape(kept, 2 * CORNERS),
     )
-
-
-def plaquette_vortices(
-    A,
-    least,
-    half_rows: int,
-    half_cols: int,
-    capacity: int,
-    periodic: bool,
-) -> tuple:
-    """Return the windings of A's plaquettes its box mask keeps, on A's backend.
-
-    Args:
-        A (Any): The field, ``(*planes, rows, cols)``, complex64 or complex128
-            (complex64 on a device, which casts complex128).
-        least (Any): One least mean intensity per plane, of A's backend.
-        half_rows (int): Half the box's rows.
-        half_cols (int): Half the box's columns.
-        capacity (int): Rows of the list.
-        periodic (bool): Whether the box wraps and the last row and column's
-            plaquettes are kept.
-
-    Returns:
-        tuple: The true count, and the list's first ``min(count, capacity)``
-            rows, ``(n, COLUMNS)`` int32, with their corners, ``(n, CORNERS)``
-            at A's width (complex64 on a device).
-
-    Raises:
-        TypeError: If A is not complex64 or complex128.
-    """
-    backend = backend_of(A)
-    if backend is Backend.CPU:
-        return host_list(A, least, half_rows, half_cols, capacity, periodic)
-    dev = kernels_of(backend)
-    n, found, corners = device_list(
-        dev, A, least, half_rows, half_cols, capacity, periodic
-    )
-    return n, found, corners.view(dev.xp.complex64)
 
 
 def plane_power(stack: np.ndarray) -> np.ndarray:
@@ -438,46 +411,6 @@ def device_place(
         },
     )
     return positions.reshape(n, 2), charges, planes
-
-
-def place(
-    found,
-    corners,
-    order,
-    rows: int,
-    cols: int,
-    spacing: tuple[float, float],
-    origin: tuple[float, float],
-) -> tuple:
-    """Return the vortices of the list's rows ``order`` picks, on found's backend.
-
-    Each is placed at the zero of its plaquette's bilinear interpolant: with
-    the corners z0 at (0, 0), z1 at (1, 0), z2 at (1, 1) and z3 at (0, 1) in
-    (u, v) = (column, row), ``z0 + B u + C v + D u v`` is 0 where ``P = z0 +
-    B u`` and ``Q = C + D u`` are parallel, a quadratic in u, and then at ``v
-    = -Re(P Q*) / |Q|^2``. Of its two roots, the one nearest the plaquette,
-    clipped to it; with neither finite, its centre. A far half wraps to the
-    first row or column. In binary64 on the CPU and CUDA, binary32 on Metal.
-
-    Args:
-        found (Any): ``(m, COLUMNS)`` int32, rows of plaquette_vortices.
-        corners (Any): ``(m, CORNERS)`` complex, their corners.
-        order (Any): ``(n,)`` integer, the rows to place, in their order.
-        rows (int): The planes' rows.
-        cols (int): The planes' columns.
-        spacing (tuple): (dx, dy), the step between columns and between rows.
-        origin (tuple): (x, y) of the point (row 0, column 0).
-
-    Returns:
-        tuple: ``(n, 2)`` positions (float64; MLX float32), ``(n,)`` int32
-            charges and ``(n,)`` int64 planes.
-    """
-    backend = backend_of(found)
-    if backend is Backend.CPU:
-        return host_place(found, corners, order, rows, cols, spacing, origin)
-    dev = kernels_of(backend)
-    pairs = dev.cast(corners, DEVICE_FIELD).view(dev.xp.float32)
-    return device_place(dev, found, pairs, order, rows, cols, spacing, origin)
 
 
 def device_detect(

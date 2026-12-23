@@ -10,6 +10,7 @@ From NLSE 2c34fb64 NLSE/vortices.py, its grid taken as a spacing and an origin
 rather than from a solver.
 """
 
+import math
 from types import ModuleType
 from typing import NamedTuple
 
@@ -118,17 +119,22 @@ def detect_vortices(
     there. It runs where the field is: numpy (or anything numpy takes) on
     libphaseutils_cpu, cupy and MLX on their GPU, in complex64 (complex128 is
     cast), with one host sync; the result is of the field's backend, ready
-    for classify_vortices.
+    for classify_vortices. A NaN pixel masks its whole plane, even with floor
+    0. An inf pixel does so only at floor 0; otherwise windings whose box
+    holds it pass, spurious ones included. Zero non-finite pixels, and the
+    outside of an aperture, first.
 
     Args:
         field (ArrayLike): ``(*planes, rows, cols)`` complex64 or complex128,
             numpy, cupy or MLX.
         smoothing (float): Half the mask box's side, in the units of
             ``spacing``, rounded to cells and clipped to 1 to half the plane;
-            a few healing lengths.
+            a few healing lengths. On the CPU the mask costs more as the box
+            grows where the box is dim.
         floor (float): The box's least mean intensity, over the plane's mean;
             0 keeps every winding.
-        spacing (tuple): (dx, dy), the step between columns and between rows.
+        spacing (tuple): (dx, dy), the step between columns and between rows,
+            both finite and positive.
         origin (tuple): (x, y) of the point (row 0, column 0).
         periodic (bool): Whether the plane wraps: the plaquettes across the
             last row and column, whose corners wrap to the first, are kept,
@@ -142,8 +148,11 @@ def detect_vortices(
 
     Raises:
         TypeError: If the field is not complex64 or complex128.
-        ValueError: If the field has no plane of 2 x 2 points at least.
+        ValueError: If the field has no plane of 2 x 2 points at least, or a
+            spacing is not finite and positive.
     """
+    if not all(math.isfinite(step) and step > 0 for step in spacing):
+        raise ValueError(f"spacing must be finite and positive, not {spacing}")
     if kernels.find_backend(field) in (None, Backend.CPU):
         A = np.asarray(field)
     else:

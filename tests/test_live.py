@@ -272,6 +272,8 @@ BORDER = 4
 TILT_TOLERANCE = 0.01
 # a planted dipole's separation (pixels)
 DIPOLE_SEPARATION = 20
+# (x, y) of a vortex (pixels) 2.2 envelope widths from the beam's centre
+DIM_VORTEX = (80.0, 60.0)
 
 
 def test_live_ignores_a_slot_the_camera_overwrites(backend):
@@ -501,3 +503,22 @@ def test_live_rigid_shift_closed_form(backend):
         for slot in range(SLOTS)
     ]
     np.testing.assert_allclose(bins, expected, atol=TOL_LIVE_RIGID_BINS)
+
+
+def _vortex_count(buffer: np.ndarray, smoothing: float, floor: float) -> int:
+    """The number of vortices Live finds in slot 0 with these mask settings."""
+    live = _live("numpy", buffer, smoothing=smoothing, floor=floor)
+    try:
+        return len(live(0, Stage.VORTICES).vortices.charges)
+    finally:
+        live.close()
+
+
+def test_live_masks_vortices_with_its_smoothing_and_floor():
+    """A vortex in the beam's centre and one in its dim wing, at DIM_VORTEX."""
+    factor = _vortex_factor(SHAPE[1] / 2, SHAPE[0] / 2, 1)
+    field = _enveloped(factor * _vortex_factor(*DIM_VORTEX, -1))
+    buffer = _ring_of(_interferogram_of(field))
+    assert _vortex_count(buffer, 4 * PITCH, 0.001) == 1
+    assert _vortex_count(buffer, 4 * PITCH, 0.0) == 2
+    assert _vortex_count(buffer, 16 * PITCH, 0.001) == 2
