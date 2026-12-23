@@ -40,7 +40,9 @@ _NATIVE_STATUS = {
 
 def bind(name: str, *argtypes) -> Callable:
     """Return the library's function ``name``, typed for ctypes, returning a status."""
-    function = getattr(library(), name)
+    # indexing gives each caller its own function object: getattr's is shared, and
+    # retyping it while another thread converts its arguments crashes
+    function = library()[name]
     function.argtypes = argtypes
     function.restype = ctypes.c_int
     return function

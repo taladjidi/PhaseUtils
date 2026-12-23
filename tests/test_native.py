@@ -3,13 +3,14 @@
 From NLSE 2c34fb64 tests/test_native.py, for libphaseutils_cpu.
 """
 
+import ctypes
 import re
 from pathlib import Path
 
 import pytest
 
 from PhaseUtils import _native
-from PhaseUtils.kernels import vortices
+from PhaseUtils.kernels import cpu, vortices
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # The header that fixes the C ABI the CPU library exports.
@@ -38,6 +39,14 @@ def test_the_cpu_library_reports_the_header_s_abi_version():
     library = _native.load_library("cpu")
     assert library.phaseutils_cpu_abi_version() == header_abi_version()
     assert _native.ABI_VERSIONS["cpu"] == header_abi_version()
+
+
+def test_each_bind_types_its_own_function():
+    """Two threads may bind and call one function at the same time."""
+    first = cpu.bind("phaseutils_cpu_abi_version", ctypes.c_int)
+    second = cpu.bind("phaseutils_cpu_abi_version")
+    assert tuple(first.argtypes) == (ctypes.c_int,)
+    assert tuple(second.argtypes) == ()
 
 
 def test_the_header_s_vortex_columns_are_the_package_s():

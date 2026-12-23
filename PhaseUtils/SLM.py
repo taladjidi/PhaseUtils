@@ -8,7 +8,6 @@ from functools import cache, lru_cache
 from types import ModuleType
 from typing import Any
 
-import numba
 import numpy as np
 
 from . import kernels
@@ -45,8 +44,7 @@ DEFAULT_CAL_VALUE = UINT8_MAX
 # Number of (m, n, theta, pitch, backend) gratings kept by grating's cache
 GRATING_CACHE_SIZE = 10
 # The float dtype the patterns are computed in, per backend: float64 on numpy
-# (as before), float32 on the devices (design/native-build.md: the device
-# paths compute in float32; Metal has no float64)
+# (as before), float32 on the devices (Metal has no float64)
 PATTERN_DTYPE = {
     Backend.CPU: np.dtype(np.float64),
     Backend.CUDA: np.dtype(np.float32),
@@ -212,30 +210,6 @@ class SLMscreen:
         cv2.destroyWindow(self.name)
 
 
-@numba.njit(cache=True, parallel=True, boundscheck=False)
-def _inv_sinc(y: np.ndarray, x_nodes: np.ndarray) -> np.ndarray:
-    """Linear interpolation of x(t), t = sqrt(1 - y), on uniform nodes in t.
-
-    Args:
-        y (np.ndarray): 1-D values, clamped to [0, 1]; NaN gives NaN.
-        x_nodes (np.ndarray): x(t) at t = k / (len(x_nodes) - 1).
-
-    Returns:
-        np.ndarray: x for each y.
-    """
-    last = x_nodes.shape[0] - 1
-    out = np.empty(y.shape, dtype=np.float64)
-    for k in numba.prange(y.shape[0]):
-        if np.isnan(y[k]):
-            out[k] = np.nan
-        else:
-            pos = math.sqrt(1.0 - min(max(y[k], 0.0), 1.0)) * last
-            node = min(int(pos), last - 1)
-            frac = pos - node
-            out[k] = x_nodes[node] + frac * (x_nodes[node + 1] - x_nodes[node])
-    return out
-
-
 @cache
 def _inv_sinc_table(backend: Backend) -> Any:
     """INV_SINC_X as float32 on a device backend, uploaded once."""
@@ -280,8 +254,7 @@ def inv_sinc(y: Any) -> Any:
     backend = kernels.find_backend(y) or Backend.CPU
     match backend:
         case Backend.CPU:
-            y = np.asarray(y, dtype=np.float64)
-            return _inv_sinc(y.ravel(), INV_SINC_X).reshape(y.shape)
+            return _slm_kernels().host_inv_sinc(np.asarray(y), INV_SINC_X)
         case _:
             dev = kernels.kernels_of(backend)
             return _slm_kernels().inv_sinc(dev, y, _inv_sinc_table(backend))
@@ -294,31 +267,6 @@ def _check_cal_value(cal_value: float) -> None:
             f"cal_value must be in (0, {UINT8_MAX}] for uint8 patterns, "
             f"got {cal_value}"
         )
-
-
-@numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
-def _phase_amplitude(
-    x_amp: np.ndarray, phase: np.ndarray, grat: np.ndarray
-) -> np.ndarray:
-    """Bolduc et al. hologram in units of 2pi, in a new array.
-
-    Args:
-        x_amp (np.ndarray): inv_sinc of the normalised amplitude, in [-pi, 0].
-        phase (np.ndarray): Target phase in rad.
-        grat (np.ndarray): Grating in units of its period, in [0, 1).
-
-    Returns:
-        np.ndarray: M * Mod(F + 2pi grat, 2pi) / 2pi, in [0, 1).
-    """
-    out = np.empty(x_amp.shape, dtype=np.float64)
-    for i in numba.prange(x_amp.shape[0]):
-        for j in range(x_amp.shape[1]):
-            # eq. 4: M = 1 + sinc^-1(A) / pi
-            mod_depth = 1.0 + x_amp[i, j] / np.pi
-            # eq. 9 with F = phase - pi * M
-            arg = phase[i, j] - np.pi * mod_depth + 2.0 * np.pi * grat[i, j]
-            out[i, j] = mod_depth * (arg % (2.0 * np.pi)) / (2.0 * np.pi)
-    return out
 
 
 def _device_nanmax(backend: Backend, A: Any) -> Any:
@@ -353,8 +301,9 @@ def phase_amplitude(
     grating of their backend cached on the device.
 
     Args:
-        amp (Any): Amplitude mask (not intensity), any real dtype: a numpy,
-          cupy or mlx array.
+        amp (Any): Amplitude mask (not intensity), >= 0, any real dtype: a
+          numpy, cupy or mlx array. Negative values give 0: put the sign in
+          phase.
         phase (Any): Phase mask in rad, same shape and array library as amp.
         grat (Any, optional): Grating in units of its period, same shape and
           array library as amp. Defaults to ``grating(*amp.shape, theta, pitch)``
@@ -370,8 +319,8 @@ def phase_amplitude(
         Any: The uint8 phase mask to display on the SLM, of amp's library.
 
     Raises:
-        ValueError: If the shapes of amp, phase and grat differ, or cal_value
-          is outside (0, 255].
+        ValueError: If the shapes of amp, phase and grat differ (the default
+          grating is 2-D), or cal_value is outside (0, 255].
         TypeError: If the arrays come from different array libraries.
     """
     if amp.shape != phase.shape:
@@ -382,18 +331,17 @@ def phase_amplitude(
     backend = _common_backend(amp, phase)
     if grat is None:
         grat = grating(*amp.shape, theta, pitch, backend=backend)
-    elif grat.shape != amp.shape:
+    else:
+        _common_backend(amp, grat)
+    if grat.shape != amp.shape:
         raise ValueError(
             f"Shape mismatch between grat {grat.shape} and amp {amp.shape}"
         )
-    else:
-        _common_backend(amp, grat)
     match backend:
         case Backend.CPU:
-            # normalised below 1, the domain of inv_sinc, into a new array
-            x_amp = inv_sinc(amp / (np.nanmax(amp) + AMP_NORM_EPS))
-            psi = _phase_amplitude(x_amp, phase, grat)
-            return np.round(psi * cal_value).astype(np.uint8)
+            return _slm_kernels().host_phase_amplitude(
+                amp, phase, grat, INV_SINC_X, AMP_NORM_EPS, cal_value
+            )
         case _:
             return _slm_kernels().phase_amplitude(
                 kernels.kernels_of(backend),
@@ -433,8 +381,8 @@ def phase_only(
           floor(Mod(phase + 2pi grat, 2pi) / 2pi * cal_value)
 
     Raises:
-        ValueError: If the shapes of intensity and phase differ, or cal_value
-          is outside (0, 255].
+        ValueError: If the shapes of intensity and phase differ, phase is not
+          2-D, or cal_value is outside (0, 255].
     """
     if intensity.shape != phase.shape:
         raise ValueError(
@@ -444,10 +392,11 @@ def phase_only(
     _check_cal_value(cal_value)
     backend = kernels.backend_of(phase)
     grat = grating(*phase.shape, theta, pitch, backend=backend)
+    if grat.shape != phase.shape:
+        raise ValueError(f"phase must be 2-D, not of shape {phase.shape}")
     match backend:
         case Backend.CPU:
-            phase_map = np.mod(phase + 2.0 * np.pi * grat, 2.0 * np.pi)
-            return np.floor(phase_map / (2.0 * np.pi) * cal_value).astype(np.uint8)
+            return _slm_kernels().host_phase_only(phase, grat, cal_value)
         case _:
             return _slm_kernels().phase_only(
                 kernels.kernels_of(backend), phase, grat, cal_value
@@ -472,19 +421,6 @@ def mgrid(m: int, n: int, *, backend: Backend = Backend.CPU) -> tuple[Any, Any]:
     cols = dev.cast(dev.xp.arange(n), np.int64)
     yy, xx = dev.xp.meshgrid(rows, cols, indexing="ij")
     return yy, xx
-
-
-@numba.njit(fastmath=True, cache=True, parallel=True, boundscheck=False)
-def _grating(m: int, n: int, theta: float, pitch: int) -> np.ndarray:
-    grating = np.zeros((m, n), dtype=np.float32)
-    c = math.cos(np.pi / 180 * theta)
-    s = math.sin(np.pi / 180 * theta)
-    for i in numba.prange(m):
-        for j in numba.prange(n):
-            grating[i, j] = c * i + s * j
-            grating[i, j] %= pitch
-            grating[i, j] /= pitch
-    return grating
 
 
 @lru_cache(maxsize=GRATING_CACHE_SIZE)
@@ -516,7 +452,7 @@ def grating(
     """
     match backend:
         case Backend.CPU:
-            out = _grating(m, n, theta, pitch)
+            out = _slm_kernels().host_grating(m, n, theta, pitch)
             out.setflags(write=False)
             return out
         case _:

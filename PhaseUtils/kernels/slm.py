@@ -1,8 +1,11 @@
-"""SLM.py's kernels: libphaseutils_cpu's dithering, the device patterns.
+"""SLM.py's kernels: libphaseutils_cpu's, and the device patterns.
 
 ``error_diffusion(image, diff_map)`` dithers a numpy float32 or float64 image
 on libphaseutils_cpu (native/cpu/slm.cpp), the rows on its pool, bit for bit
-the sequential scan. The device functions launch shared_source/slm.h, in
+the sequential scan. ``host_inv_sinc``, ``host_phase_amplitude``,
+``host_phase_only`` and ``host_grating`` run the same library's pattern kernels
+on numpy arrays, cast here to the C types; shapes are the caller's to check.
+The device functions launch shared_source/slm.h, in
 float32: ``inv_sinc``, ``phase_amplitude`` and ``phase_only`` take arrays of
 one device backend and give back that backend's arrays. PhaseUtils/SLM.py
 holds the tables and caches they read.
@@ -28,6 +31,45 @@ DITHER_ENTRIES = {
 }
 # Columns of a diffusion map row: dx, dy, numerator, denominator.
 MAP_COLUMNS = 4
+# The array arguments of the pattern kernels, by C type.
+F64_ARRAY = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS")
+F32_ARRAY = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
+U8_ARRAY = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
+# The C entry points of the pattern kernels, with their argument types.
+PATTERN_ENTRIES = {
+    "phaseutils_cpu_inv_sinc": (
+        F64_ARRAY,
+        ctypes.c_size_t,
+        F64_ARRAY,
+        ctypes.c_size_t,
+        F64_ARRAY,
+    ),
+    "phaseutils_cpu_phase_amplitude": (
+        F64_ARRAY,
+        F64_ARRAY,
+        F32_ARRAY,
+        ctypes.c_size_t,
+        F64_ARRAY,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_double,
+        U8_ARRAY,
+    ),
+    "phaseutils_cpu_phase_only": (
+        F64_ARRAY,
+        F32_ARRAY,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        U8_ARRAY,
+    ),
+    "phaseutils_cpu_grating": (
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_double,
+        F32_ARRAY,
+    ),
+}
 
 
 @functools.cache
@@ -79,6 +121,88 @@ def error_diffusion(image: np.ndarray, diff_map: np.ndarray) -> np.ndarray:
             f"non-zero denominators, not {table.tolist()}"
         )
     kernels_of(Backend.CPU).check(status, "error_diffusion_dithering")
+    return out
+
+
+def run_pattern(name: str, *args) -> None:
+    """Run a pattern kernel of libphaseutils_cpu and check its status."""
+    cpu = kernels_of(Backend.CPU)
+    cpu.check(cpu.bind(name, *PATTERN_ENTRIES[name])(*args), name)
+
+
+def host_inv_sinc(y: np.ndarray, table: np.ndarray) -> np.ndarray:
+    """Return inv_sinc of a numpy array as float64, y's shape.
+
+    Args:
+        y (np.ndarray): Values, clamped to [0, 1]; NaN gives NaN.
+        table (np.ndarray): SLM.INV_SINC_X, float64.
+    """
+    out = np.empty(y.shape, dtype=np.float64)
+    run_pattern(
+        "phaseutils_cpu_inv_sinc",
+        np.ascontiguousarray(y, dtype=np.float64),
+        y.size,
+        table,
+        table.size,
+        out,
+    )
+    return out
+
+
+def host_phase_amplitude(
+    amp: np.ndarray,
+    phase: np.ndarray,
+    grat: np.ndarray,
+    table: np.ndarray,
+    eps: float,
+    cal: float,
+) -> np.ndarray:
+    """Return the uint8 Bolduc hologram of numpy arrays of one shape.
+
+    Args:
+        amp (np.ndarray): Amplitude, >= 0.
+        phase (np.ndarray): Target phase in rad.
+        grat (np.ndarray): Grating in units of its period.
+        table (np.ndarray): SLM.INV_SINC_X, float64.
+        eps (float): Added to amp's largest value, NaN ignored
+            (SLM.AMP_NORM_EPS).
+        cal (float): Pixel value of 2 pi.
+    """
+    amp = np.ascontiguousarray(amp, dtype=np.float64)
+    out = np.empty(amp.shape, dtype=np.uint8)
+    run_pattern(
+        "phaseutils_cpu_phase_amplitude",
+        amp,
+        np.ascontiguousarray(phase, dtype=np.float64),
+        np.ascontiguousarray(grat, dtype=np.float32),
+        amp.size,
+        table,
+        table.size,
+        np.nanmax(amp) + eps,
+        cal,
+        out,
+    )
+    return out
+
+
+def host_phase_only(phase: np.ndarray, grat: np.ndarray, cal: float) -> np.ndarray:
+    """Return the uint8 phase-only pattern of numpy arrays of one shape."""
+    out = np.empty(phase.shape, dtype=np.uint8)
+    run_pattern(
+        "phaseutils_cpu_phase_only",
+        np.ascontiguousarray(phase, dtype=np.float64),
+        np.ascontiguousarray(grat, dtype=np.float32),
+        phase.size,
+        cal,
+        out,
+    )
+    return out
+
+
+def host_grating(m: int, n: int, theta: float, pitch: float) -> np.ndarray:
+    """Return the (m, n) float32 grating, theta in degrees, pitch in px."""
+    out = np.empty((m, n), dtype=np.float32)
+    run_pattern("phaseutils_cpu_grating", m, n, theta, pitch, out)
     return out
 
 

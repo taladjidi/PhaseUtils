@@ -2,10 +2,11 @@
 
     uv run python bench/slm.py [numpy|cupy|mlx] [threads]
 
-phase_amplitude and phase_only (the kernels of shared_source/slm.h against
-the same arithmetic in the backend's xp), and error_diffusion_dithering
-(libphaseutils_cpu's rows in parallel, on one thread, numba's sequential scan
-of before, and on a device with the copies to the host and back). Warm, synchronised, median of REPEATS, in ms.
+phase_amplitude and phase_only (on a device, the kernels of shared_source/slm.h
+against the same arithmetic in the backend's xp), grating and inv_sinc on numpy,
+and error_diffusion_dithering (libphaseutils_cpu's rows in parallel and on one
+thread, and on a device with the copies to the host and back). Warm,
+synchronised, median of REPEATS, in ms.
 """
 
 import math
@@ -13,7 +14,6 @@ import statistics
 import sys
 import time
 
-import numba
 import numpy as np
 
 from PhaseUtils import SLM, kernels
@@ -77,24 +77,6 @@ def phase_only_xp(dev, phase, grat, cal):
     return dev.cast(xp.floor(shown * cal), np.uint8)
 
 
-@numba.njit(fastmath=True, cache=True, boundscheck=False)
-def dithering_before(ni, diff_map):
-    """error_diffusion_dithering of ee6429f: numba, sequential, in place."""
-    for y in range(ni.shape[0]):
-        for x in range(ni.shape[1]):
-            old_pixel = ni[y, x]
-            new_pixel = np.round(old_pixel)
-            quantization_error = old_pixel - new_pixel
-            ni[y, x] = new_pixel
-            for dx, dy, diffusion_coeff0, diffusion_coeff1 in diff_map:
-                xn, yn = x + dx, y + dy
-                if (0 <= xn < ni.shape[1]) and (0 <= yn < ni.shape[0]):
-                    ni[yn, xn] += (
-                        quantization_error * diffusion_coeff0 / diffusion_coeff1
-                    )
-    return ni
-
-
 def host_timings(amp, phase, image, threads: int) -> dict:
     """numpy's timings, libphaseutils_cpu on `threads` threads."""
     cpu = kernels_of(Backend.CPU)
@@ -107,9 +89,11 @@ def host_timings(amp, phase, image, threads: int) -> dict:
         "phase_only f64": median_ms(
             Backend.CPU, SLM.phase_only, amp, phase, THETA, PITCH
         ),
-        "dithering numba before f64": median_ms(
-            Backend.CPU, lambda a: dithering_before(a.copy(), diff_map), image
+        # the function under grating's cache
+        "grating": median_ms(
+            Backend.CPU, SLM.grating.__wrapped__, ROWS, COLS, THETA, PITCH
         ),
+        "inv_sinc f64": median_ms(Backend.CPU, SLM.inv_sinc, amp),
     }
     for dtype in (np.float64, np.float32):
         name = np.dtype(dtype).name

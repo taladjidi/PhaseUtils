@@ -19,7 +19,6 @@ uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/taladjidi/PhaseUt
 
 - `numpy`
 - `scipy`
-- `numba` (the remaining JIT kernels of `SLM.py`)
 - optional: `matplotlib` (`plot`), `scikit-image` (`contrast`), `opencv-python` and `screeninfo` (`slm`)
 
 ### GPU computing

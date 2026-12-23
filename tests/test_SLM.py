@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -57,6 +58,9 @@ ELEMENTWISE_TOL = 1e3 * FLOAT64_EPS
 FLOAT32_ULPS = 16
 # Image of the threads test: rows long enough that several run at once
 DITHER_ROWS, DITHER_COLS = 300, 500
+# Calls each of two Python threads makes in the concurrency test, enough for
+# them to overlap
+THREAD_CALLS = 20
 
 
 def library(backend: str) -> Backend:
@@ -112,8 +116,8 @@ def amp_phase():
     return rng.random((M, N)), 2 * np.pi * rng.random((M, N))
 
 
-def test_import_needs_numpy_and_numba_only():
-    blocked = ("cv2", "screeninfo", "scipy", "matplotlib")
+def test_import_needs_numpy_only():
+    blocked = ("cv2", "screeninfo", "scipy", "matplotlib", "numba")
     code = (
         "import sys\n"
         f"for name in {blocked!r}:\n"
@@ -266,6 +270,72 @@ def test_phase_amplitude_rejects_bad_input(amp_phase):
         phase_amplitude(amp, phase, grating(M, N + 1))
     with pytest.raises(ValueError):
         phase_amplitude(amp, phase, cal_value=UINT8_MAX + 1)
+
+
+@pytest.mark.parametrize("theta", [45, 0])
+@pytest.mark.parametrize("pattern", [phase_amplitude, phase_only])
+def test_patterns_reject_1d_input(pattern, theta):
+    line = np.zeros(M)
+    with pytest.raises(ValueError):
+        pattern(line, line, theta=theta)
+
+
+def patterns(amp, phase) -> list:
+    """THREAD_CALLS rounds of the three patterns, the grating made anew."""
+    found = []
+    for _ in range(THREAD_CALLS):
+        grating.cache_clear()
+        found.append(
+            (
+                phase_amplitude(amp, phase),
+                phase_only(amp, phase),
+                grating(*amp.shape, 45, 8),
+            )
+        )
+    return found
+
+
+def test_patterns_from_two_threads(amp_phase):
+    expected = patterns(*amp_phase)[0]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(patterns, *amp_phase) for _ in range(2)]
+    for future in futures:
+        for found in future.result():
+            for got, want in zip(found, expected, strict=True):
+                np.testing.assert_array_equal(got, want)
+
+
+def test_patterns_nan_pixels_are_zero(amp_phase):
+    amp, phase = (a.copy() for a in amp_phase)
+    full = phase_amplitude(amp, phase), phase_only(amp, phase)
+    # not amp's maximum, which would change the normalisation
+    assert amp[1, 2] < amp.max()
+    amp[1, 2] = np.nan
+    phase[3, 4] = np.nan
+    full[0][1, 2] = full[0][3, 4] = full[1][3, 4] = 0
+    np.testing.assert_array_equal(phase_amplitude(amp, phase), full[0])
+    np.testing.assert_array_equal(phase_only(amp, phase), full[1])
+
+
+def test_patterns_take_non_contiguous_arrays(amp_phase):
+    amp, phase = (a[:, ::2] for a in amp_phase)
+    grat = np.asfortranarray(grating(*amp.shape, 45, 8), dtype=np.float64)
+    tight = np.ascontiguousarray(amp), np.ascontiguousarray(phase)
+    np.testing.assert_array_equal(
+        phase_amplitude(amp, phase, grat), phase_amplitude(*tight)
+    )
+    np.testing.assert_array_equal(phase_only(amp, phase), phase_only(*tight))
+    np.testing.assert_array_equal(inv_sinc(amp), inv_sinc(tight[0]))
+
+
+def test_inv_sinc_accepts_integers():
+    assert inv_sinc(np.array([0, 1])).tolist() == [-np.pi, 0.0]
+
+
+def test_phase_only_rejects_mismatched_shapes(amp_phase):
+    amp, phase = amp_phase
+    with pytest.raises(ValueError):
+        phase_only(amp, phase[:, 1:])
 
 
 @pytest.mark.parametrize("theta, pitch", [(45, 8), (90, 7)])

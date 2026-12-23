@@ -210,6 +210,30 @@ PHASEUTILS_CPU_API int phaseutils_cpu_error_diffusion_f64(const double *image, s
                                                           size_t cols,
                                                           const int32_t *diffusion_map,
                                                           size_t entries, double *out);
+
+/* SLM.py's pattern kernels. The arrays are C-order, of `count` elements each,
+   and trusted to be; the blocks run on the pool. table holds x(t) at
+   t = k / (nodes - 1), nodes >= 2 (SLM.INV_SINC_X).
+
+   inv_sinc: out[i] = x in [-pi, 0] with sin(x)/x = y[i], interpolated linearly
+   on table in t = sqrt(1 - y); y is clamped to [0, 1], NaN gives NaN. */
+PHASEUTILS_CPU_API int phaseutils_cpu_inv_sinc(const double *y, size_t count,
+                                               const double *table, size_t nodes,
+                                               double *out);
+/* Bolduc et al. (2013) eq. 4 and 9: M = 1 + inv_sinc(amp / peak) / pi,
+   psi = M ((phase - pi M + 2 pi grat) mod 2 pi) / 2 pi,
+   out = rint(psi cal), ties to even, 0 if psi is NaN. 0 < cal <= 255. */
+PHASEUTILS_CPU_API int phaseutils_cpu_phase_amplitude(
+    const double *amp, const double *phase, const float *grat, size_t count,
+    const double *table, size_t nodes, double peak, double cal, uint8_t *out);
+/* out = trunc(((phase + 2 pi grat) mod 2 pi) / 2 pi cal), the product 2 pi grat
+   rounded to float32; 0 for a non-finite value. 0 < cal <= 255. */
+PHASEUTILS_CPU_API int phaseutils_cpu_phase_only(const double *phase, const float *grat,
+                                                 size_t count, double cal, uint8_t *out);
+/* out[i, j] = ((cos(theta) i + sin(theta) j) mod pitch) / pitch, rows x cols,
+   theta in degrees, in binary64, stored as float32. */
+PHASEUTILS_CPU_API int phaseutils_cpu_grating(size_t rows, size_t cols, double theta,
+                                              double pitch, float *out);
 #ifdef __cplusplus
 }
 #endif

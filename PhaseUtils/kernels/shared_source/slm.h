@@ -44,7 +44,7 @@ DEVICE void inv_sinc(int i, GLOBAL const float *y, GLOBAL const float *table,
     x[i] = slm_inv_sinc(y[i], table, size[0]);
 }
 
-/* Bolduc et al. (2013) eq. 4 and 9 at pixel i, as SLM.py's _phase_amplitude:
+/* Bolduc et al. (2013) eq. 4 and 9 at pixel i, as native/cpu/slm.cpp's:
    M = 1 + inv_sinc(amp / (peak + eps)) / pi, psi = M ((phase - pi M + 2 pi
    grat) mod 2 pi) / 2 pi, out = rint(psi cal) (0 for a NaN amplitude).
    params = {peak, eps, cal}; size = {nodes}. */

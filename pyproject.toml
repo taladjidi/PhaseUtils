@@ -27,7 +27,6 @@ classifiers = [
 dependencies = [
     "numpy>=2",
     "scipy>=1.11",
-    "numba>=0.60", # the JIT kernels off the live path (SLM)
 ]
 
 [project.optional-dependencies]
