@@ -54,7 +54,7 @@ kinetic energy is $\tfrac m2\int|\mathbf u|^2\,d^2r$ (their Eq. (25)).
 $\mathbf u = \mathbf u^i + \mathbf u^c$ with $\nabla\cdot\mathbf u^i = 0$ and
 $\nabla\times\mathbf u^c = 0$ (Sec. II D). In Fourier space the compressible
 part is the projection of $\hat{\mathbf u}$ on $\mathbf k$
-({src}`velocity.cpp L119-L143 <native/cpu/velocity.cpp#L119-L143>`):
+({src}`velocity.cpp L121-L145 <native/cpu/velocity.cpp#L121-L145>`):
 
 $$
 \hat{\mathbf u}^c(\mathbf k) = \frac{\mathbf k\,(\mathbf k\cdot\hat{\mathbf u}(\mathbf k))}{|\mathbf k|^2},
@@ -64,7 +64,7 @@ $$
 
 with $\hat{\mathbf u}$ the `rfft2` of each component and $\mathbf k$ numpy's
 `fftfreq` of each axis
-({src}`frequency <native/cpu/velocity.cpp#L112-L117>`; the scale of $\mathbf k$
+({src}`frequency <native/cpu/velocity.cpp#L114-L119>`; the scale of $\mathbf k$
 cancels). The uniform flow, $\mathbf k = 0$, is both divergence- and curl-free:
 it goes to $\mathbf u^i$. The projection treats the plane as periodic, the
 finite differences above do not: a field whose phase does not wrap round the
@@ -80,7 +80,7 @@ both components, with no $\tfrac12$ or $\delta^2$
 {func}`~PhaseUtils.velocity.energy_spectrum` splits each into rings of
 $|\mathbf k|$ of $|\hat{\mathbf u}|^2/(N_yN_x)$ over the whole spectrum, ring
 $n$ holding the modes whose $|\mathbf k|$ rounds to
-$n\,2\pi/(\min(N_y,N_x)\,\delta)$ ({src}`velocity.py L249-L276 <PhaseUtils/velocity.py#L249-L276>`); by
+$n\,2\pi/(\min(N_y,N_x)\,\delta)$ ({src}`velocity.py L249-L279 <PhaseUtils/velocity.py#L249-L279>`); by
 [Parseval's theorem](https://en.wikipedia.org/wiki/Parseval%27s_theorem)
 the rings add up to {func}`~PhaseUtils.velocity.energy`. For the energy
 spectra as Bradley and Anderson define them, see {doc}`spectra`.

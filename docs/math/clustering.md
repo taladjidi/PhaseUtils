@@ -56,10 +56,10 @@ to a fused multiply-add, so that every backend takes the same decisions
 `dipoles` holds the pairs $(i, j)$, $i < j$, in the order rule 1 found them;
 the clusters are the rows of a sparse matrix, cluster $c$ being
 `members[offsets[c]:offsets[c + 1]]`
-({src}`vortices.py L53-L72 <PhaseUtils/vortices.py#L53-L72>`).
+({src}`vortices.py L54-L73 <PhaseUtils/vortices.py#L54-L73>`).
 {func}`~PhaseUtils.vortices.cluster_histogram` counts the clusters by size,
 {func}`~PhaseUtils.vortices.cluster_barycenters` returns each cluster's mean
 position $\bar{\mathbf r}_c$, and {func}`~PhaseUtils.vortices.cluster_radii`
 its members' mean distance to it,
 $\frac{1}{|c|}\sum_{i \in c} |\mathbf r_i - \bar{\mathbf r}_c|$
-({src}`vortices.py L340-L363 <PhaseUtils/vortices.py#L340-L363>`).
+({src}`vortices.py L349-L372 <PhaseUtils/vortices.py#L349-L372>`).

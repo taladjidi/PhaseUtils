@@ -70,7 +70,7 @@ $c + 1 - h_x$ to $c + h_x$, wrapped on a periodic plane and clipped to it
 otherwise ({src}`vortices.cpp L63-L77 <native/cpu/vortices.cpp#L63-L77>`),
 with $h = \operatorname{round}(\text{smoothing} / \text{step})$ clipped to
 $[1, N/2]$ along each axis
-({src}`vortices.py L89-L92 <PhaseUtils/vortices.py#L89-L92>`). Outside a beam
+({src}`vortices.py L90-L93 <PhaseUtils/vortices.py#L90-L93>`). Outside a beam
 the phase of the noise winds everywhere; these windings are not the beam's
 vortices, and the mask drops them. `floor = 0` keeps every winding.
 

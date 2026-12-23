@@ -13,7 +13,7 @@ Gallery: {doc}`/auto_examples/plot_demodulation`,
 
 A probe $E$ interferes with a reference $E_\mathrm{ref}$ tilted by the carrier
 $\mathbf k_c$
-({src}`contrast.py L476-L480 <PhaseUtils/contrast.py#L476-L480>`):
+({src}`contrast.py L502-L506 <PhaseUtils/contrast.py#L502-L506>`):
 
 $$
 I(\mathbf r) = \left|E_\mathrm{ref}(\mathbf r)\,e^{-i\mathbf k_c\cdot\mathbf r}
@@ -38,7 +38,7 @@ The band is the open disk of radius $R$ bins about the carrier, moved to
 frequency 0 and scaled
 ({src}`contrast.cpp L82-L103 <native/cpu/contrast.cpp#L82-L103>`,
 {src}`L190-L191 <native/cpu/contrast.cpp#L190-L191>`;
-the limit {src}`kernels/contrast.py L90 <PhaseUtils/kernels/contrast.py#L90>`):
+the limit {src}`kernels/contrast.py L101 <PhaseUtils/kernels/contrast.py#L101>`):
 
 $$
 D(u, v) = s\,\tilde I(c_y + u,\ c_x + v)\quad\text{if } u^2 + v^2 < \lceil R^2 \rceil,
@@ -59,27 +59,27 @@ $$
 - {func}`~PhaseUtils.contrast.im_osc_fast`: $M = N$, so $f(\mathbf j)$ is
   $E_\mathrm{ref}^*E$ at pixel $\mathbf j$, low-passed by the band. Default
   carrier $(N_y/4, N_x/4)$, $R = \min(N_y, N_x)/4$ (integer division;
-  {src}`contrast.py L497-L500 <PhaseUtils/contrast.py#L497-L500>`).
+  {src}`contrast.py L523-L526 <PhaseUtils/contrast.py#L523-L526>`).
 - {func}`~PhaseUtils.contrast.im_osc_fast_t`: $M = N/2$
-  ({src}`kernels/contrast.py L89 <PhaseUtils/kernels/contrast.py#L89>`), and
+  ({src}`kernels/contrast.py L100 <PhaseUtils/kernels/contrast.py#L100>`), and
   $e^{2\pi i u j / (N/2)} = e^{2\pi i u (2 j) / N}$: $f(\mathbf j)$ is the same
   low-passed $E_\mathrm{ref}^*E$ at the even pixel $2\mathbf j$, at a quarter
   of the cost. Default carrier $(N_y/4, (N_x/2+1)/2)$, the centre of the
   `rfft2` half plane's quadrant, and $R = \min(N_y, N_x)/4$
-  ({src}`contrast.py L510-L517 <PhaseUtils/contrast.py#L510-L517>`).
+  ({src}`contrast.py L536-L538 <PhaseUtils/contrast.py#L536-L538>`).
 
 The field is exact where the spectrum of $E_\mathrm{ref}^*E$ lies inside the
 band and the other terms outside it; the gallery's tilted, curved beam comes
 back to $10^{-6}$ rad. For a 2D image the field is then rotated so that its
 centre value $f(M_y/2, M_x/2)$ is real and $\ge 0$
-({src}`kernels/contrast.py L379-L385 <PhaseUtils/kernels/contrast.py#L379-L385>`).
+({src}`kernels/contrast.py L408-L414 <PhaseUtils/kernels/contrast.py#L408-L414>`).
 
 ## The carrier offset
 
 {func}`~PhaseUtils.contrast.carrier_offset` returns the centroid of $|D|$
 about the carrier, in rad per unit of the pixel pitch $p$
 ({src}`contrast.cpp L113-L133 <native/cpu/contrast.cpp#L113-L133>`,
-{src}`kernels/contrast.py L432-L450 <PhaseUtils/kernels/contrast.py#L432-L450>`):
+{src}`kernels/contrast.py L619-L637 <PhaseUtils/kernels/contrast.py#L619-L637>`):
 
 $$
 k_x = \frac{2\pi}{N_x p}\,\frac{\sum |D(u,v)|\,v}{\sum |D(u,v)|},\qquad
@@ -120,9 +120,9 @@ only as far as the floor is small against the disc.
 
 The low-pass part $|E_\mathrm{ref}|^2 + |E|^2$ is the disk of radius
 $\lfloor(\sqrt 2 - 1) R\rfloor$ bins about bin 0
-({src}`contrast.py L504-L506 <PhaseUtils/contrast.py#L504-L506>`).
+({src}`contrast.py L530-L532 <PhaseUtils/contrast.py#L530-L532>`).
 {func}`~PhaseUtils.contrast.contr_fast` divides
-({src}`contrast.py L651 <PhaseUtils/contrast.py#L651>`):
+({src}`contrast.py L723 <PhaseUtils/contrast.py#L723>`):
 
 $$
 C = \frac{2|f|}{|E_\mathrm{ref}|^2 + |E|^2}
