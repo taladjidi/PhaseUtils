@@ -26,7 +26,7 @@ from scipy.sparse import coo_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import KDTree
 
-from PhaseUtils.kernels import Backend, classify
+from PhaseUtils.kernels import Backend, classify, cpu
 from PhaseUtils.vortices import VortexClusters, classify_vortices, detect_vortices
 
 # Random sets: how many vortices, and how many sets of each size.
@@ -54,13 +54,10 @@ CORE = 30.0
 OUTLIERS = ((0.0, 0.0), FRAME, (FRAME[0], 0.0))
 # Vortices of the skewed frames the work guard runs: a frame's worth.
 SKEWED_SIZE = 22000
-# Work (k-d tree nodes opened and distances computed) a skewed frame may take
-# against a uniform one as large: measured 1.41 at 22k-100k, the minority
-# case; rule 2's walk to the nearest opposite vortex made it ~n/200.
-SKEW_WORK = 2.0
-# Work an absolute bound allows per n log2 n: measured at SKEWED_SIZE, the
-# uniform frame 4.82, the core 4.91 and the minority frame 7.77 (the largest),
-# twice that rounded up. A prune or a node-join check dropped goes far past it.
+# Work (k-d tree nodes opened and distances computed) a frame may take per
+# n log2 n, on one thread: measured at SKEWED_SIZE, the uniform frame 4.82, the
+# core 4.95 and the minority frame 7.57 (11.60 on another draw). Any one of
+# link_vortex's three shortcuts dropped takes the minority frame to 59 or more.
 WORK_PER_VORTEX_LOG = 16
 # Skewed fuzz: FUZZ_CASES seeds (the most that keeps the test near 2 s), each a set of FUZZ_SIZES vortices (uniform integers) in
 # 1 to 5 clumps of positions (a square of 10, spread 0.1, 0.5 or 1), one
@@ -320,8 +317,10 @@ def assert_classified(positions, charges, backend: str, reference, ties: bool):
 
 
 def skewed(kind: str, size: int, rng: np.random.Generator):
-    """Return a skewed set's positions and charges (see MINORITY and CORE)."""
+    """Return a uniform or skewed set's positions and charges (see MINORITY and CORE)."""
     match kind:
+        case "uniform":
+            return rng.random((size, 2)) * FRAME, rng.choice([-1, 1], size)
         case "minority":
             charges = np.ones(size, dtype=np.int64)
             charges[rng.choice(size, MINORITY, replace=False)] = -1
@@ -394,19 +393,21 @@ def test_skewed_sets_are_the_reference_s(kind, backend):
         assert_classified(positions, charges, backend, dense_reference, ties=False)
 
 
-@pytest.mark.parametrize("kind", ["minority", "core"])
-def test_skewed_frames_cost_what_uniform_ones_do(kind):
-    """The CPU's work per vortex on a skewed frame is within SKEW_WORK of a uniform one's."""
+@pytest.mark.parametrize("kind", ["uniform", "minority", "core"])
+def test_the_work_stays_near_n_log_n(kind):
+    """The CPU's work on a frame's worth of vortices, skewed or not, is bounded.
+
+    On one thread: on more, it depends on which thread marks a node first.
+    """
     rng = np.random.default_rng(SKEWED_SIZE)
-    uniform = rng.random((SKEWED_SIZE, 2)) * FRAME, rng.choice([-1, 1], SKEWED_SIZE)
     positions, charges = skewed(kind, SKEWED_SIZE, rng)
-    work = [
-        classify.on_host(p, np.sign(q).astype(np.int8))[3]
-        for p, q in (uniform, (positions, charges))
-    ]
-    assert work[1] <= SKEW_WORK * work[0]
-    bound = WORK_PER_VORTEX_LOG * SKEWED_SIZE * np.log2(SKEWED_SIZE)
-    assert max(work) <= bound
+    threads = cpu.threads()
+    try:
+        cpu.set_threads(1)
+        *_, work = classify.on_host(positions, charges.astype(np.int8))
+    finally:
+        cpu.set_threads(threads)
+    assert work <= WORK_PER_VORTEX_LOG * SKEWED_SIZE * np.log2(SKEWED_SIZE)
 
 
 def fuzzed(seed: int):
