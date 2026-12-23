@@ -28,7 +28,8 @@ DEVICE float velocity_wrapped(float step) {
                                     : step;
 }
 
-// 0 at a node, as np.angle: Metal's fast atan2(0, 0) is NaN
+// 0 at a node, signed zeros included, as the CPU's angle_rows: Metal's fast
+// atan2(0, 0) is NaN
 DEVICE float velocity_angle(velocity_complex z) {
     float re = VELOCITY_RE(z), im = VELOCITY_IM(z);
     return (re == 0.0f && im == 0.0f) ? 0.0f : atan2(im, re);

@@ -38,6 +38,12 @@ DEVICE_TOLERANCE = 2e-6
 
 SPECTRUM_GRID = (64, 65)  # pixels, (rows, columns)
 SPECTRUM_MODE = 5  # periods of the cosine across the columns
+PARSEVAL_GRIDS = (SPECTRUM_GRID, (64, 64))  # pixels, without and with a Nyquist column
+RING_GRID = (64, 128)  # pixels, (rows, columns), non-square
+RING = 5  # |k| = RING * 2 pi / (min(RING_GRID) pixels) of the plane waves
+NODE = (3, 4)  # pixel (row, column) of the signed-zero node
+NODE_GRID = (8, 9)  # pixels
+SIGNED_ZEROS = (complex(-0.0, 0.0), complex(0.0, -0.0))
 
 DRAG_STACK = 3  # planes of the stacked drag force test
 
@@ -174,9 +180,10 @@ def test_device_is_numpy(backend, shape, k_max):
         assert np.abs(host(g) - e).max() < DEVICE_TOLERANCE * np.abs(e).max()
 
 
-def test_energy_parseval(backend):
-    u_comp, u_inc = np.random.default_rng(0).random((2, 2, *SPECTRUM_GRID))
-    pixels = SPECTRUM_GRID[0] * SPECTRUM_GRID[1]
+@pytest.mark.parametrize("shape", PARSEVAL_GRIDS)
+def test_energy_parseval(backend, shape):
+    u_comp, u_inc = np.random.default_rng(0).random((2, 2, *shape))
+    pixels = shape[0] * shape[1]
     spectral = [np.sum(np.abs(fft.fft2(u)) ** 2) / pixels for u in (u_comp, u_inc)]
     energies = velocity.energy(on(u_comp, backend), on(u_inc, backend))
     assert energies == pytest.approx(spectral, rel=SUM_TOLERANCE[backend])
@@ -207,6 +214,29 @@ def test_energy_spectrum_of_a_cosine(backend):
     assert np.allclose(spectrum, expected, rtol=0, atol=tolerance)
 
 
+@pytest.mark.parametrize("axis", (0, 1))  # the wave along y, then along x
+def test_energy_spectrum_rings_are_physical(backend, axis):
+    periods = RING * RING_GRID[axis] // min(RING_GRID)  # the same |k| on both axes
+    phase = 2 * np.pi * periods * np.indices(RING_GRID)[axis] / RING_GRID[axis]
+    u = np.zeros((2, *RING_GRID))
+    u[0] = np.cos(phase)
+    spectrum = host(velocity.energy_spectrum(on(u, backend), on(u, backend))[0])
+    pixels = RING_GRID[0] * RING_GRID[1]
+    expected = np.zeros_like(spectrum)
+    expected[RING] = pixels / 2
+    tolerance = SUM_TOLERANCE[backend] * pixels
+    assert np.allclose(spectrum, expected, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize("node", SIGNED_ZEROS)
+def test_gradient_at_a_signed_zero_node(node):
+    field = np.ones(NODE_GRID, np.complex64)
+    field[NODE] = 0
+    expected = velocity.velocity(field)
+    field[NODE] = node
+    assert np.array_equal(velocity.velocity(field), expected)
+
+
 def test_energy_spectrum_refuses_a_field():
     with pytest.raises(TypeError):
         velocity.energy_spectrum(np.ones((2, 4, 4), np.complex64), np.ones((2, 4, 4)))
@@ -226,6 +256,19 @@ def test_drag_force_of_a_linear_potential(backend):
         [-np.arange(1, DRAG_STACK + 1) * ny * nx, np.zeros(DRAG_STACK)], 1
     )
     assert np.allclose(forces, expected, rtol=SUM_TOLERANCE[backend])
+
+
+def test_drag_force_of_a_tilted_potential(backend):
+    # F = -sum I grad U = -(N, 2 N) for U = x + 2 y and I = 1, N pixels
+    ny, nx = SPECTRUM_GRID
+    y, x = np.indices(SPECTRUM_GRID)
+    psi = on(np.ones(SPECTRUM_GRID), backend)
+    rising = (x + 2 * y).astype(np.float64)
+    falling = ((nx - 1 - x) + 2 * (ny - 1 - y)).astype(np.uint16)
+    for potential, sign in ((rising, -1), (falling, 1)):
+        force = host(velocity.drag_force(psi, on(potential, backend)))
+        expected = sign * ny * nx * np.array([1, 2])
+        assert np.allclose(force, expected, rtol=SUM_TOLERANCE[backend])
 
 
 def test_drag_force_refuses_a_field():

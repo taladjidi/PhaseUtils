@@ -257,7 +257,7 @@ def _radial_power(u):
 
     Returns:
         Any: sum of |FFT(u)|^2 / (ny * nx) over each ring, the ring n holding
-          the modes whose distance to k = 0 rounds to n pixels of k.
+          the modes whose |k| rounds to n * 2 pi / (min(ny, nx) * spacing).
 
     Raises:
         TypeError: If u is complex.
@@ -273,7 +273,10 @@ def _radial_power(u):
         [power[:, :1], 2 * power[:, 1:mirrored], power[:, mirrored:]], axis=1
     )
     power = dev.fft.fftshift(power, axes=(0,))
-    return az_sum(power, center=(0, ny // 2))
+    side = min(ny, nx)
+    return flow.radial_sum(
+        power, (0, ny // 2), counted=False, scale=(side / nx, side / ny)
+    )[0]
 
 
 def energy_spectrum(ucomp, uinc) -> tuple:
@@ -288,7 +291,8 @@ def energy_spectrum(ucomp, uinc) -> tuple:
 
     Returns:
         (Ucc, Uii): The compressible / incompressible energies as a function
-        of the wavevector k, in rings of one pixel of k.
+        of the wavevector k: ring n holds the modes whose |k| rounds to
+        n * 2 pi / (min(ny, nx) * spacing).
     """
     return _radial_power(ucomp), _radial_power(uinc)
 
@@ -359,6 +363,7 @@ def drag_force(psi, U):
     U = _on(dev, U)
     if flow.is_complex(U):
         U = xp.real(U)
+    U = U * 1.0  # an unsigned U would wrap in the differences
     fx = -xp.sum(_derivative(xp, U, -1) * psi, axis=(-2, -1))
     fy = -xp.sum(_derivative(xp, U, -2) * psi, axis=(-2, -1))
     return xp.stack([fx, fy], axis=-1)

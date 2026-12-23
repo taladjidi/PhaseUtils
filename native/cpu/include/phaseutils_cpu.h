@@ -9,7 +9,7 @@
 /* Raised with any change to the exports, a function added included;
    PhaseUtils/_native.py's ABI_VERSIONS["cpu"] holds the same number and
    refuses any other. */
-#define PHASEUTILS_CPU_ABI_VERSION 5
+#define PHASEUTILS_CPU_ABI_VERSION 6
 
 #if defined(__GNUC__)
 #define PHASEUTILS_CPU_API __attribute__((visibility("default")))
@@ -175,15 +175,15 @@ PHASEUTILS_CPU_API int phaseutils_cpu_longitudinal_c64(float *spectrum, size_t r
                                                        size_t cols);
 
 /* Radial sums about (cx, cy) (column, row): pixel (r, c) goes to bin
-   nearbyint(sqrt((r - cy)^2 + (c - cx)^2)) in binary64; sums[bin] gets its
+   nearbyint(sqrt(((r - cy) sy)^2 + ((c - cx) sx)^2)) in binary64; sums[bin] gets its
    values summed in binary64 and counts[bin], unless counts is null, its
    pixels. bins must be above every corner's bin. */
 PHASEUTILS_CPU_API int phaseutils_cpu_radial_sum_f32(
-    const float *image, size_t rows, size_t cols, double cx, double cy, size_t bins,
-    double *sums, int64_t *counts);
+    const float *image, size_t rows, size_t cols, double cx, double cy, double sx,
+    double sy, size_t bins, double *sums, int64_t *counts);
 PHASEUTILS_CPU_API int phaseutils_cpu_radial_sum_f64(
-    const double *image, size_t rows, size_t cols, double cx, double cy, size_t bins,
-    double *sums, int64_t *counts);
+    const double *image, size_t rows, size_t cols, double cx, double cy, double sx,
+    double sy, size_t bins, double *sums, int64_t *counts);
 
 /* out[i] = sum over the lags of corr (rows x cols, zero lag at (rows / 2,
    cols / 2)) of corr J0(k[i] d |lag|), |lag| in points, in binary64; the

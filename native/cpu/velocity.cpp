@@ -89,7 +89,9 @@ void angle_rows(void *context, std::size_t task) {
     const std::size_t first = task * ROWS_PER_TASK * a.cols;
     const std::size_t last = std::min(a.rows, (task + 1) * ROWS_PER_TASK) * a.cols;
     for (std::size_t i = first; i < last; ++i) {
-        a.phase[i] = std::atan2(a.field[2 * i + 1], a.field[2 * i]);
+        const float re = a.field[2 * i], im = a.field[2 * i + 1];
+        // 0 at a node, signed zeros included, as velocity_angle on the devices
+        a.phase[i] = re == 0.0f && im == 0.0f ? 0.0f : std::atan2(im, re);
     }
 }
 
@@ -145,15 +147,16 @@ template <class T>
 struct Radial {
     const T *image;
     std::size_t rows, cols, bins;
-    double cx, cy;
+    double cx, cy, sx, sy;
     double *sums;     // tasks x bins
     int64_t *counts;  // tasks x bins, or null
 };
 
-// np.rint of the distance of pixel (r, c) to (cx, cy), as velocity.py's
-// former _radial_bins: (r - cy)^2 + (c - cx)^2 in binary64, rounded half to even.
-std::size_t radial_bin(std::size_t r, std::size_t c, double cx, double cy) {
-    const double dy = double(r) - cy, dx = double(c) - cx;
+// np.rint of the distance of pixel (r, c) to (cx, cy), its offsets scaled by
+// (sx, sy): the squares summed in binary64, rounded half to even.
+std::size_t radial_bin(std::size_t r, std::size_t c, double cx, double cy, double sx,
+                       double sy) {
+    const double dy = (double(r) - cy) * sy, dx = (double(c) - cx) * sx;
     return std::size_t(std::nearbyint(std::sqrt(dy * dy + dx * dx)));
 }
 
@@ -165,7 +168,7 @@ void radial_rows(void *context, std::size_t task) {
     const std::size_t last = std::min(a.rows, (task + 1) * ROWS_PER_TASK);
     for (std::size_t r = task * ROWS_PER_TASK; r < last; ++r) {
         for (std::size_t c = 0; c < a.cols; ++c) {
-            const std::size_t bin = radial_bin(r, c, a.cx, a.cy);
+            const std::size_t bin = radial_bin(r, c, a.cx, a.cy, a.sx, a.sy);
             sums[bin] += double(a.image[r * a.cols + c]);
             if (counts != nullptr) {
                 counts[bin] += 1;
@@ -176,15 +179,16 @@ void radial_rows(void *context, std::size_t task) {
 
 template <class T>
 int radial_sum(const T *image, std::size_t rows, std::size_t cols, double cx, double cy,
-               std::size_t bins, double *sums, int64_t *counts) {
+               double sx, double sy, std::size_t bins, double *sums, int64_t *counts) {
     if (image == nullptr || sums == nullptr || rows == 0 || cols == 0 ||
-        !std::isfinite(cx) || !std::isfinite(cy)) {
+        !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(sx) ||
+        !std::isfinite(sy)) {
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     }
     // The farthest pixel is a corner: every bin is below the corners' greatest.
     for (std::size_t r : {std::size_t(0), rows - 1}) {
         for (std::size_t c : {std::size_t(0), cols - 1}) {
-            if (radial_bin(r, c, cx, cy) >= bins) {
+            if (radial_bin(r, c, cx, cy, sx, sy) >= bins) {
                 return PHASEUTILS_CPU_BAD_ARGUMENT;
             }
         }
@@ -198,7 +202,7 @@ int radial_sum(const T *image, std::size_t rows, std::size_t cols, double cx, do
     } catch (const std::bad_alloc &) {
         return PHASEUTILS_CPU_NO_MEMORY;
     }
-    Radial<T> a{image, rows, cols, bins, cx, cy, partial.data(),
+    Radial<T> a{image, rows, cols, bins, cx, cy, sx, sy, partial.data(),
                 counts == nullptr ? nullptr : partial_counts.data()};
     if (phaseutils::pool::parallel_for(count, radial_rows<T>, &a) != 0) {
         return PHASEUTILS_CPU_NO_THREADS;
@@ -312,15 +316,17 @@ int phaseutils_cpu_longitudinal_c64(float *spectrum, size_t rows, size_t cols) {
 }
 
 int phaseutils_cpu_radial_sum_f32(const float *image, size_t rows, size_t cols,
-                                  double cx, double cy, size_t bins, double *sums,
+                                  double cx, double cy, double sx,
+                                  double sy, size_t bins, double *sums,
                                   int64_t *counts) {
-    return radial_sum(image, rows, cols, cx, cy, bins, sums, counts);
+    return radial_sum(image, rows, cols, cx, cy, sx, sy, bins, sums, counts);
 }
 
 int phaseutils_cpu_radial_sum_f64(const double *image, size_t rows, size_t cols,
-                                  double cx, double cy, size_t bins, double *sums,
+                                  double cx, double cy, double sx,
+                                  double sy, size_t bins, double *sums,
                                   int64_t *counts) {
-    return radial_sum(image, rows, cols, cx, cy, bins, sums, counts);
+    return radial_sum(image, rows, cols, cx, cy, sx, sy, bins, sums, counts);
 }
 
 int phaseutils_cpu_bessel_sum(const double *corr, size_t rows, size_t cols, double d,

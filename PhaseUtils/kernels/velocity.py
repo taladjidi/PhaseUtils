@@ -7,7 +7,7 @@
 * ``longitudinal(spectrum, cols)``: the part along k of the rfft2 spectra of
   a real vector field, ``(2, rows, cols // 2 + 1)`` complex64; 0 at k = 0.
 * ``radial_sum(image, center, bins, counted)``: sums (and pixel counts) over
-  rings of rounded distance to center.
+  rings of rounded distance to center, its offsets scaled by (sx, sy).
 * ``bessel_sum(corr, d, k)``: ``sum corr J0(k d |lag|)`` over the lags of a
   correlation, a host float64 array.
 
@@ -210,23 +210,34 @@ def longitudinal(spectrum, cols: int):
             return out
 
 
-def bin_count(shape: tuple[int, int], center: tuple[float, float]) -> int:
+def bin_count(
+    shape: tuple[int, int],
+    center: tuple[float, float],
+    scale: tuple[float, float] = (1.0, 1.0),
+) -> int:
     """Return the rings of radial_sum: one past the farthest corner's."""
     rows, cols = shape
-    dy = np.array([0, rows - 1], dtype=np.float64) - center[1]
-    dx = np.array([0, cols - 1], dtype=np.float64) - center[0]
+    dy = (np.array([0, rows - 1], dtype=np.float64) - center[1]) * scale[1]
+    dx = (np.array([0, cols - 1], dtype=np.float64) - center[0]) * scale[0]
     return int(np.rint(np.sqrt((dy[:, None] ** 2 + dx[None, :] ** 2).max()))) + 1
 
 
-def radial_sum(image, center: tuple[float, float], counted: bool):
+def radial_sum(
+    image,
+    center: tuple[float, float],
+    counted: bool,
+    scale: tuple[float, float] = (1.0, 1.0),
+):
     """Return image summed over rings of rounded distance to center, and their counts.
 
-    Pixel (r, c) goes to ring ``rint(sqrt((r - cy)^2 + (c - cx)^2))``.
+    Pixel (r, c) goes to ring ``rint(sqrt(((r - cy) sy)^2 + ((c - cx) sx)^2))``.
 
     Args:
         image (Any): A real ``(rows, cols)`` image of any backend.
         center (tuple): ``(cx, cy)``, in pixels (column, row).
         counted (bool): Whether to count each ring's pixels.
+        scale (tuple, optional): ``(sx, sy)``, rings per pixel along the
+          columns and the rows. Defaults to (1, 1).
 
     Returns:
         tuple: The sums (float64 on the CPU and CUDA, float32 on Metal) and
@@ -243,18 +254,25 @@ def radial_sum(image, center: tuple[float, float], counted: bool):
     elif not all(math.isfinite(v) for v in center):
         raise ValueError(f"the center is finite, not {center}")
     shape = (int(image.shape[0]), int(image.shape[1]))
-    bins = bin_count(shape, center)
+    bins = bin_count(shape, center, scale)
     backend = backend_of(image)
     match backend:
         case Backend.CPU:
-            return host_radial_sum(image, shape, center, bins, counted)
+            return host_radial_sum(image, shape, center, bins, counted, scale)
         case Backend.CUDA | Backend.METAL:
             return device_radial_sum(
-                kernels_of(backend), image, shape, center, bins, counted
+                kernels_of(backend), image, shape, center, bins, counted, scale
             )
 
 
-def host_radial_sum(image: np.ndarray, shape, center, bins: int, counted: bool):
+def host_radial_sum(
+    image: np.ndarray,
+    shape,
+    center,
+    bins: int,
+    counted: bool,
+    scale: tuple[float, float] = (1.0, 1.0),
+):
     """Return the sums of radial_sum on libphaseutils_cpu."""
     wide = image.dtype != REAL32
     image = np.ascontiguousarray(image, dtype=np.float64 if wide else REAL32)
@@ -268,6 +286,8 @@ def host_radial_sum(image: np.ndarray, shape, center, bins: int, counted: bool):
         size,
         real,
         real,
+        real,
+        real,
         size,
         pointer,
         pointer,
@@ -277,6 +297,8 @@ def host_radial_sum(image: np.ndarray, shape, center, bins: int, counted: bool):
         *shape,
         float(center[0]),
         float(center[1]),
+        float(scale[0]),
+        float(scale[1]),
         bins,
         sums.ctypes.data,
         None if counts is None else counts.ctypes.data,
@@ -285,11 +307,23 @@ def host_radial_sum(image: np.ndarray, shape, center, bins: int, counted: bool):
     return sums, counts
 
 
-def device_radial_sum(dev: ModuleType, image, shape, center, bins: int, counted: bool):
+def device_radial_sum(
+    dev: ModuleType,
+    image,
+    shape,
+    center,
+    bins: int,
+    counted: bool,
+    scale: tuple[float, float] = (1.0, 1.0),
+):
     """Return the sums of radial_sum on a device: the rings in REAL, a scatter-add."""
     rows, cols = shape
-    y2 = dev.cast(dev.from_host((np.arange(rows) - center[1]) ** 2), dev.REAL)
-    x2 = dev.cast(dev.from_host((np.arange(cols) - center[0]) ** 2), dev.REAL)
+    y2 = dev.cast(
+        dev.from_host(((np.arange(rows) - center[1]) * scale[1]) ** 2), dev.REAL
+    )
+    x2 = dev.cast(
+        dev.from_host(((np.arange(cols) - center[0]) * scale[0]) ** 2), dev.REAL
+    )
     xp = dev.xp
     ring = xp.round(xp.sqrt(y2[:, None] + x2[None, :])).astype(dev.xp.int32)
     ring = xp.minimum(ring, bins - 1).reshape(-1)

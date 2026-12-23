@@ -78,8 +78,9 @@ $\sum_{\text{pixels}}|\mathbf u^c|^2$ and $\sum_{\text{pixels}}|\mathbf u^i|^2$,
 both components, with no $\tfrac12$ or $\delta^2$
 ({src}`velocity.py L231-L246 <PhaseUtils/velocity.py#L231-L246>`).
 {func}`~PhaseUtils.velocity.energy_spectrum` splits each into rings of
-$|\mathbf k|$, one bin wide, of $|\hat{\mathbf u}|^2/(N_yN_x)$ over the whole
-spectrum ({src}`velocity.py L249-L276 <PhaseUtils/velocity.py#L249-L276>`); by
+$|\mathbf k|$ of $|\hat{\mathbf u}|^2/(N_yN_x)$ over the whole spectrum, ring
+$n$ holding the modes whose $|\mathbf k|$ rounds to
+$n\,2\pi/(\min(N_y,N_x)\,\delta)$ ({src}`velocity.py L249-L276 <PhaseUtils/velocity.py#L249-L276>`); by
 [Parseval's theorem](https://en.wikipedia.org/wiki/Parseval%27s_theorem)
 the rings add up to {func}`~PhaseUtils.velocity.energy`. For the energy
 spectra as Bradley and Anderson define them, see {doc}`spectra`.
