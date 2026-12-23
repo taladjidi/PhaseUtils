@@ -491,12 +491,13 @@ def test_hyper_gaussian(backend, k):
     assert host(out)[M // 2, N // 2 + radius] == pytest.approx(np.exp(-1))
 
 
-def test_disk_area(backend):
-    radius = 20
-    out = disk(4 * radius, 4 * radius, radius, backend=library(backend))
-    area = np.count_nonzero(host(out))
-    # lattice points vs area: within the annulus of half-width sqrt(2) / 2
-    assert abs(area - np.pi * radius**2) <= 2 * np.sqrt(2) * np.pi * radius
+def test_disk_is_the_mask(backend):
+    radius = 12
+    ii, jj = np.mgrid[0:M, 0:N]
+    expected = np.where(np.hypot(ii - M / 2, jj - N / 2) < radius, 7, 0)
+    out = host(disk(M, N, radius, 7, backend=library(backend)))
+    assert out.dtype == np.uint8
+    np.testing.assert_array_equal(out, expected)
 
 
 def test_circle_is_the_annulus(backend):
@@ -506,6 +507,181 @@ def test_circle_is_the_annulus(backend):
     expected = np.where(np.abs(r - radius) < width / 2, 255, 0)
     out = circle(M, N, radius, width, backend=library(backend))
     np.testing.assert_array_equal(host(out), expected)
+
+
+def test_circle_value(backend):
+    out = host(circle(M, N, 15, 6, 7, backend=library(backend)))
+    r = np.hypot(*np.mgrid[-(M // 2) : M - M // 2, -(N // 2) : N - N // 2])
+    np.testing.assert_array_equal(out, np.where(np.abs(r - 15) < 3, 7, 0))
+
+
+def test_snake_instability(backend):
+    ii, _ = np.mgrid[0:M, 0:N]
+    out = snake_instability(M, N, backend=library(backend))
+    expected = np.where(ii >= M // 2, np.pi, 0)
+    np.testing.assert_allclose(
+        host(out), expected, rtol=0, atol=elementwise_tol(out, np.pi)
+    )
+
+
+def test_codify_two_values(backend):
+    f1, f2, size, x_shift, y_shift = 0.3, 0.7, 8, 5, -3
+    # positive shifts move the square to lower indices
+    top, left = M // 2 - size - y_shift, N // 2 - size - x_shift
+    expected = np.zeros((M, N))
+    expected[top : top + 2 * size, left : left + size] = 2 * np.pi * f1
+    expected[top : top + 2 * size, left + size : left + 2 * size] = 2 * np.pi * f2
+    out = codify_two_values(
+        M,
+        N,
+        f1,
+        f2,
+        size,
+        x_shift=x_shift,
+        y_shift=y_shift,
+        backend=library(backend),
+    )
+    tol = elementwise_tol(out, 2 * np.pi)
+    assert circular_distance(host(out), expected).max() <= tol
+    assert np.abs(host(out)).max() <= np.pi + tol
+
+
+def test_hyberbolic_tangent(backend):
+    width, contrast, angle = 5.0, 0.8, np.deg2rad(30)
+    i, j = np.mgrid[0:M, 0:N]
+    u = (np.cos(angle) * (j - N / 2) + np.sin(angle) * (i - M / 2)) / width
+    expected = 1 - contrast + contrast * (1 + np.tanh(u)) / 2
+    out = hyberbolic_tangent(M, N, width, contrast, 30, backend=library(backend))
+    np.testing.assert_allclose(
+        host(out), expected, rtol=0, atol=elementwise_tol(out, N / width)
+    )
+
+
+def test_hyberbolic_tangent_2d(backend):
+    contrast, angle, xi = 0.8, np.deg2rad(30), 4.0
+    i, j = np.mgrid[0:M, 0:N]
+    x, y = j - N / 2 + 7, i - M / 2 - 3
+    u = np.hypot(np.cos(angle) * x, np.sin(angle) * y) / xi
+    expected = 1 - contrast + contrast * np.tanh(u)
+    out = hyberbolic_tangent_2d(
+        M, N, contrast, 30, (7, -3), xi, backend=library(backend)
+    )
+    np.testing.assert_allclose(
+        host(out), expected, rtol=0, atol=elementwise_tol(out, N / xi)
+    )
+
+
+def test_smooth_ring(backend):
+    ell, p, r0, dr = 2, 0.3, 15, 6
+    i, j = np.mgrid[0:M, 0:N]
+    x, y = j - N / 2, i - M / 2
+    r = np.hypot(x, y)
+    amp, phase = smooth_ring(M, N, ell, p, r0, dr, backend=library(backend))
+    np.testing.assert_allclose(
+        host(amp),
+        np.exp(-(((r - r0) / (dr / 2)) ** 2)),
+        rtol=0,
+        atol=elementwise_tol(amp, N),
+    )
+    tol = elementwise_tol(phase, ell * np.pi + p * r.max())
+    expected = ell * np.arctan2(y, x) + p * r
+    assert circular_distance(host(phase), expected).max() <= tol
+    assert np.abs(host(phase)).max() <= np.pi + tol
+
+
+@pytest.mark.parametrize("mach", [0.9, -0.9])
+def test_jrs(backend, mach):
+    y0, x0, xi = 20, 30, 4.0
+    i, j = np.mgrid[0:M, 0:N]
+    eps2 = 1 - mach**2
+    u = np.sqrt(eps2) * (j - x0) / xi
+    v = eps2 * (i - y0) / xi
+    d = 3 / 2 + v**2 + u**2
+    amp, phase = jrs(M, N, y0, x0, mach, xi, backend=library(backend))
+    np.testing.assert_allclose(
+        host(amp),
+        np.sqrt(1 - 4 * eps2 * (3 / 2 + v**2 - u**2) / d**2),
+        rtol=0,
+        atol=elementwise_tol(amp),
+    )
+    np.testing.assert_allclose(
+        host(phase),
+        -2 * np.sqrt(2) * np.sqrt(eps2) * u / d,
+        rtol=0,
+        atol=elementwise_tol(phase),
+    )
+
+
+@pytest.mark.parametrize("mach", [np.sqrt(5 / 8), -np.sqrt(5 / 8), 1.0])
+def test_jrs_domain_bounds(backend, mach):
+    amp, phase = jrs(M, N, 20, 30, float(mach), 4.0, backend=library(backend))
+    assert np.isfinite(host(amp)).all()
+    assert np.isfinite(host(phase)).all()
+
+
+@pytest.mark.parametrize("mach", [0.0, 0.5, -0.5, 0.79, 1.01, -1.01, np.nan])
+def test_jrs_rejects_mach(mach):
+    with pytest.raises(ValueError, match="Mach"):
+        jrs(M, N, 20, 30, mach, 4.0)
+
+
+@pytest.mark.parametrize("ll", [1, -1])
+def test_wrapped_phase_is_pi_not_minus_pi(backend, ll):
+    # above the core arctan2 is pi, so ll = -1 gives -pi before the wrap
+    out = host(vortex(M, N, 20, 30, ll, backend=library(backend)))
+    assert (out[:20, 30] == out.dtype.type(np.pi)).all()
+
+
+# Monitors (name, x, y, width, height) of the SLMscreen tests, positions in px
+FAKE_MONITORS = [
+    ("HDMI-1", 0, 0, 40, 30),
+    ("HDMI-11", 40, 7, 20, 10),
+    ("DP-2", 60, 9, 16, 8),
+]
+
+
+def fake_screen(monkeypatch) -> list:
+    """Fake cv2 and screeninfo in sys.modules; return the window moves."""
+    from types import ModuleType, SimpleNamespace
+
+    moves = []
+    cv2 = ModuleType("cv2")
+    cv2.WINDOW_NORMAL = cv2.WND_PROP_FULLSCREEN = cv2.WINDOW_FULLSCREEN = 0
+    cv2.namedWindow = cv2.setWindowProperty = lambda *args: None
+    cv2.imshow = cv2.waitKey = lambda *args: None
+    cv2.moveWindow = lambda name, x, y: moves.append((x, y))
+    screeninfo = ModuleType("screeninfo")
+    fields = ("name", "x", "y", "width", "height")
+    screeninfo.get_monitors = lambda: [
+        SimpleNamespace(**dict(zip(fields, m, strict=True))) for m in FAKE_MONITORS
+    ]
+    monkeypatch.setitem(sys.modules, "cv2", cv2)
+    monkeypatch.setitem(sys.modules, "screeninfo", screeninfo)
+    return moves
+
+
+@pytest.mark.parametrize(
+    "position, monitor",
+    [("HDMI-1", 0), ("HDMI-11", 1), ("DP", 2), (2, 2), (11, 1)],
+)
+def test_slm_screen_monitor(monkeypatch, position, monitor):
+    from PhaseUtils.SLM import SLMscreen
+
+    moves = fake_screen(monkeypatch)
+    screen = SLMscreen(position)
+    _, x, y, width, height = FAKE_MONITORS[monitor]
+    assert moves == [(x, y)]
+    assert (screen.resX, screen.resY) == (width, height)
+
+
+@pytest.mark.parametrize("position", ["HDMI", "VGA"])
+def test_slm_screen_needs_one_match(monkeypatch, position):
+    from PhaseUtils.SLM import SLMscreen
+
+    moves = fake_screen(monkeypatch)
+    with pytest.raises(ConnectionError, match="HDMI-1.*HDMI-11.*DP-2"):
+        SLMscreen(position)
+    assert moves == []
 
 
 # Each pattern generator, its arguments, the magnitude of its argument (for
@@ -529,7 +705,7 @@ GENERATORS = [
     (codify_two_values, (M, N, 0.3, 0.7, 8), {}, 2 * np.pi, True),
     (hyberbolic_tangent, (M, N, 5.0, 0.8, 30), {}, N / 5.0, False),
     (hyberbolic_tangent_2d, (M, N, 0.8, 30, (2, 3), 4.0), {}, N / 4.0, False),
-    (jrs, (M, N, 20, 30, 0.5, 4.0), {}, 1.0, False),
+    (jrs, (M, N, 20, 30, 0.9, 4.0), {}, 1.0, False),
     (smooth_ring, (M, N, 2, 0.3, 15, 6), {}, 2 * np.pi + 0.3 * N, True),
     (
         black_hole_phase_profile,
@@ -548,13 +724,16 @@ GENERATORS = [
 )
 def test_generator_device_matches_numpy(backend, function, args, kwargs, scale, phase):
     """Every pattern on every backend: the backend's array, numpy's shape and
-    values (exact where integer), within float32 on the devices."""
-    expected = function(*args, **kwargs)
+    values (exact where integer), within float32 on the devices. numpy's
+    values are pinned by the closed forms above."""
     found = function(*args, **kwargs, backend=library(backend))
-    expected = expected if isinstance(expected, tuple) else (expected,)
     found = found if isinstance(found, tuple) else (found,)
+    assert all(kernels.backend_of(got) is library(backend) for got in found)
+    if backend == "numpy":
+        return
+    expected = function(*args, **kwargs)
+    expected = expected if isinstance(expected, tuple) else (expected,)
     for want, got in zip(expected, found, strict=True):
-        assert kernels.backend_of(got) is library(backend)
         got = host(got)
         assert got.shape == want.shape
         if want.dtype.kind in "biu":

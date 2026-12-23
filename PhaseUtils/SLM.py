@@ -58,6 +58,9 @@ DITHER_DEFAULT_DTYPE = {
     Backend.METAL: np.dtype(np.float32),
 }
 TWO_PI = 2.0 * math.pi
+# Smallest |Mach| of jrs (dimensionless): the minimum of its squared amplitude,
+# at the centre, is 1 - 8 eps**2 / 3 with eps**2 = 1 - Mach**2
+JRS_MIN_MACH = math.sqrt(5 / 8)
 DIFFUSION_MAPS = {}
 DIFFUSION_MAPS["floyd-steinberg"] = np.array(
     [
@@ -160,30 +163,38 @@ class SLMscreen:
     Needs the `slm` extra (opencv-python, screeninfo), imported on use only.
     """
 
-    def __init__(self, position: int, name: str = "SLM"):
+    def __init__(self, position: int | str, name: str = "SLM"):
         """Initializes the SLM screen
 
         Args:
-            position (int): Position of the SLM screen
+            position (int | str): The monitor named str(position), else the only
+              one whose name contains it
             name (str, optional): Name of the SLM window. Defaults to "SLM".
+
+        Raises:
+            ConnectionError: If no monitor, or more than one, matches.
         """
         import cv2
         import screeninfo
 
-        self.shift = None
-        for m in screeninfo.get_monitors():
-            if m.name is None:
-                continue
-            if str(position) in m.name:
-                self.shift = m.x
-                self.resX = m.width
-                self.resY = m.height
-        if self.shift is None:
-            raise ConnectionError("Could not find SLM !")
+        wanted = str(position)
+        monitors = [m for m in screeninfo.get_monitors() if m.name is not None]
+        matches = [m for m in monitors if m.name == wanted] or [
+            m for m in monitors if wanted in m.name
+        ]
+        if len(matches) != 1:
+            raise ConnectionError(
+                f"Could not find a single SLM monitor {wanted!r} among "
+                f"{[m.name for m in monitors]}"
+            )
         else:
+            (monitor,) = matches
+            self.shift = monitor.x
+            self.resX = monitor.width
+            self.resY = monitor.height
             self.name = name
             cv2.namedWindow(name, cv2.WINDOW_NORMAL)
-            cv2.moveWindow(name, self.shift, 0)
+            cv2.moveWindow(name, monitor.x, monitor.y)
             cv2.setWindowProperty(
                 name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN
             )
@@ -534,13 +545,6 @@ def error_diffusion_dithering(
               *  2
            1  1         / 4
 
-    Stevenson-Arce::
-
-                      *   .  32
-        12   .   26   .  30   .  16
-        .   12    .  26   .  12   .
-        5    .   12   .  12   .   5    / 200
-
     Atkinson::
 
               *   1   1    / 8
@@ -653,7 +657,6 @@ def hyper_gaussian(
     n: int,
     R: int,
     k: float,
-    value: int = 255,
     *,
     backend: Backend = Backend.CPU,
 ) -> Any:
@@ -664,7 +667,6 @@ def hyper_gaussian(
         n (int): Size in j
         R (int): Radius in px
         k (float): Order: exp(-(r / R)**k)
-        value (int, optional): Unused, kept for the signature.
         backend (Backend, optional): Array library of the result. Defaults
           to numpy.
 
@@ -768,7 +770,8 @@ def vortex(
         n (int): Size of the pattern in j
         i (int): i position of vortex
         j (int): j position of vortex
-        ll (int): Charge of vortex
+        ll (int): Charge of vortex; ll > 0 reads as charge -ll in
+          detect_vortices
         backend (Backend, optional): Array library of the result. Defaults
           to numpy.
 
@@ -797,14 +800,21 @@ def jrs(
         n (int): Size of the pattern in j
         y0 (float): i position of center
         x0 (float): j position of center
-        Mach (float): velocity of the jrs over the speed of sound
+        Mach (float): velocity of the jrs over the speed of sound, with
+          sqrt(5 / 8) <= |Mach| <= 1: the squared amplitude at the centre,
+          1 - 8 (1 - Mach**2) / 3, is negative below
         xi (float): healing length in px
         backend (Backend, optional): Array library of the result. Defaults
           to numpy.
 
     Returns:
         tuple: The amplitude and the phase mask to display on the SLM
+
+    Raises:
+        ValueError: If |Mach| is outside [sqrt(5 / 8), 1].
     """
+    if not JRS_MIN_MACH <= abs(Mach) <= 1:
+        raise ValueError(f"jrs needs sqrt(5/8) <= |Mach| <= 1, got {Mach}")
     dev, y, x = _axes(m, n, backend)
     x = x - x0
     y = y - y0
@@ -874,12 +884,12 @@ def bragg_density_profile(
     *,
     backend: Backend = Backend.CPU,
 ) -> Any:
-    """Generates a density modulation in cos(kp*xx)
+    """Generates a density modulation in cos(2 pi kp xx)
 
     Args:
         m (int): Number of rows
         n (int): Number of columns
-        kp (float): Wavevector in m^-1
+        kp (float): Spatial frequency in cycles per metre (not a wavevector)
         alpha (float, optional): Modulation depth. Defaults to 0.1.
         SLM_pitch (float, optional): SLM pixel pitch in m. Defaults to 8.0e-6
         width (int, optional): Width of the strip pattern on the SLM in pixels
@@ -919,9 +929,11 @@ def codify_two_values(
         size (int): Half width of the codification square zone. Default is 16
         max_value (float): Max phase value availabe for the codification.
           Default is 2pi
-        x_shift (int): Shift to apply along the x coordinate to the phase mask.
+        x_shift (int): Shift to apply along the x coordinate to the phase mask;
+                       a positive value moves the pattern to lower indices.
                        Default is 0
-        y_shift (int): Shift to apply along the y coordinate to the phase mask.
+        y_shift (int): Shift to apply along the y coordinate to the phase mask;
+                       a positive value moves the pattern to lower indices.
                        Default is 0
         backend (Backend, optional): Array library of the result. Defaults
           to numpy.
@@ -995,7 +1007,8 @@ def hyberbolic_tangent_2d(
         Defaults to 1.
         angle (float, optional): Angle of the transition zone.
         Defaults to 90.
-        pos (tuple, optional): Shift (x, y) of the centre in px.
+        pos (tuple, optional): Shift (x, y) in px; a positive value moves the
+          pattern to lower indices.
         xi (float, optional): Width of the transition zone.
         backend (Backend, optional): Array library of the result. Defaults
           to numpy.
