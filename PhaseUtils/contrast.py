@@ -173,7 +173,7 @@ def waist(im, plot=False) -> tuple[float, float]:
         import matplotlib.pyplot as plt
 
         absc, ordo = np.arange(out_x.size), np.arange(out_y.size)
-        fig, ax = plt.subplots(1, 2)
+        _, ax = plt.subplots(1, 2)
         ax[0].plot(absc, out_x)
         tex = r"$w_x$"
         pm = r"$\pm$"
@@ -190,7 +190,7 @@ def waist(im, plot=False) -> tuple[float, float]:
 
 
 def cache(
-    radius: int,
+    radius: float,
     center: tuple = (1024, 1024),
     out: bool = True,
     nb_pix: tuple = (2048, 2048),
@@ -198,7 +198,7 @@ def cache(
     """Defines a circular mask
 
     Args:
-        radius (int): Radius of the mask
+        radius (float): Radius of the mask
         center (tuple, optional): Center of the mask. Defaults to (1024, 1024).
         out (bool, optional): Masks the outside of the disk. Defaults to True.
         nb_pix (tuple, optional): Shape of the mask. Defaults to (2048, 2048).

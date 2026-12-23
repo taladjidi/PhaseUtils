@@ -1,13 +1,15 @@
+import multiprocessing
+from typing import Any
+
+import matplotlib.pyplot as plt
+import matplotlib.style as mplstyle
 import numpy as np
 import scipy.fft
-import matplotlib.pyplot as plt
 from matplotlib import animation
 from matplotlib.widgets import Slider
-import multiprocessing
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
-import PhaseUtils.contrast as contrast
-import matplotlib.style as mplstyle
-from typing import Any
+
+from PhaseUtils import contrast
 
 mplstyle.use("fast")
 
@@ -30,7 +32,7 @@ def monitor_fourier_fringes(cam: Any) -> None:
         None
     """
     # grab first frame for reference
-    ret, frame = cam.read()
+    _, frame = cam.read()
     # allocate array to store current picture
     frames = np.array(frame, dtype=np.float32)
     # instantiate frame handler for asynchronous acquisition
@@ -61,7 +63,7 @@ def monitor_fourier_fringes(cam: Any) -> None:
         Args:
             i (int): Counter from the animate function
         """
-        ret, frames[:, :] = cam.read()
+        _, frames[:, :] = cam.read()
         frames_fft = scipy.fft.rfft2(frames, workers=multiprocessing.cpu_count())
         im0.set_data(np.log10(np.abs(frames_fft[0 : frames_fft.shape[0] // 2, :])))
         im1.set_data(np.log10(np.abs(frames_fft[frames_fft.shape[0] // 2 :, :])))
@@ -69,7 +71,7 @@ def monitor_fourier_fringes(cam: Any) -> None:
 
     # need to assign the animation to a variable or else it gets immediately
     # garbage collected
-    anim = animation.FuncAnimation(
+    _anim = animation.FuncAnimation(
         fig, animate, interval=16, blit=True, cache_frame_data=False
     )
     plt.show(block=True)
@@ -109,13 +111,13 @@ def monitor_phase(cam: Any):
         im1.set_clim(np.nanmin(cont), np.nanmax(cont))
         return im0, im1
 
-    anim = animation.FuncAnimation(
+    _anim = animation.FuncAnimation(
         fig, animate, interval=0, blit=True, cache_frame_data=False
     )
     plt.show(block=True)
 
 
-def monitor_fourier_space(cam: any) -> None:
+def monitor_fourier_space(cam: Any) -> None:
     """Displays a pop up window to monitor in live the Fourier space
 
     Args:
@@ -125,7 +127,7 @@ def monitor_fourier_space(cam: any) -> None:
         None
     """
     # grab first frame for reference
-    ret, frame = cam.read()
+    _, frame = cam.read()
     # allocate array to store current picture
     frames = np.array(frame, dtype=np.float32)
     # instantiate frame handler for asynchronous acquisition
@@ -149,14 +151,14 @@ def monitor_fourier_space(cam: any) -> None:
         Args:
             i (int): Counter from the animate function
         """
-        ret, frames[:, :] = cam.read()
+        _, frames[:, :] = cam.read()
         im_fringe[:, :] = contrast.im_osc_fast_t(frames, cont=False)
         im_fft = np.abs(np.fft.fftshift(scipy.fft.fft2(im_fringe)))
         im0.set_data(np.log10(im_fft))
         im1.set_data(frames)
         return im0, im1
 
-    anim = animation.FuncAnimation(
+    _anim = animation.FuncAnimation(
         fig, animate, interval=16, blit=True, cache_frame_data=False
     )
     plt.show(block=True)
@@ -178,7 +180,7 @@ def monitor_abs_speed(cam: Any, y_range: int, r_calib=0.08 * 2) -> tuple:
     """
     # grab first frame for reference
 
-    ret, frame = cam.read()
+    _, frame = cam.read()
     im_fringe = contrast.im_osc_fast_t(frame, cont=False)
 
     phase = contrast.angle_fast(im_fringe)
@@ -238,9 +240,9 @@ def monitor_abs_speed(cam: Any, y_range: int, r_calib=0.08 * 2) -> tuple:
     ax2.add_patch(rectangle)
 
     # Sliders to control rectangle location and size
-    rect_x_slider_ax = fig.add_axes([0.1, 0.03, 0.65, 0.03])
-    rect_y_slider_ax = fig.add_axes([0.1, 0.01, 0.65, 0.03])
-    rect_width_slider_ax = fig.add_axes([0.1, 0.05, 0.65, 0.03])
+    rect_x_slider_ax = fig.add_axes((0.1, 0.03, 0.65, 0.03))
+    rect_y_slider_ax = fig.add_axes((0.1, 0.01, 0.65, 0.03))
+    rect_width_slider_ax = fig.add_axes((0.1, 0.05, 0.65, 0.03))
 
     rect_x_slider = Slider(rect_x_slider_ax, "pos X", 0, phase.shape[1], valinit=x1)
     rect_y_slider = Slider(rect_y_slider_ax, "pos Y", 0, phase.shape[0], valinit=y1)
@@ -270,7 +272,7 @@ def monitor_abs_speed(cam: Any, y_range: int, r_calib=0.08 * 2) -> tuple:
         Returns:
             im0, im1, im2, rectangle: the tuple containing the updated artists
         """
-        ret, frame = cam.read()
+        _, frame = cam.read()
         im_fringe[:, :] = contrast.im_osc_fast_t(frame, cont=False)
         x1, y1 = int(np.round(rect_x_slider.val)), int(np.round(rect_y_slider.val))
         mean_range = int(rect_width_slider.val)
@@ -290,7 +292,7 @@ def monitor_abs_speed(cam: Any, y_range: int, r_calib=0.08 * 2) -> tuple:
         rectangle.set_width(rect_width_slider.val)
         return im0, im1, im2, rectangle
 
-    anim = animation.FuncAnimation(fig, animate, interval=33, blit=True)
+    _anim = animation.FuncAnimation(fig, animate, interval=33, blit=True)
     plt.show(block=True)
 
     return phase, cont, frame

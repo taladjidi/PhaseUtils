@@ -59,7 +59,7 @@ def cored_vortex(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 
 x, y = grid(SHAPE, DX)
-place = {"spacing": (DX, DX), "origin": origin(SHAPE, DX)}
+corner = origin(SHAPE, DX)
 
 # %%
 # The linear field
@@ -67,7 +67,9 @@ place = {"spacing": (DX, DX), "origin": origin(SHAPE, DX)}
 # ``floor=0`` keeps every winding: the linear field is dark at its zero and
 # bright far from it, so a mask relative to the mean would drop it.
 for charge in (+1, -1):
-    found = detect_vortices(linear_vortex(x, y, charge), floor=0, **place)
+    found = detect_vortices(
+        linear_vortex(x, y, charge), floor=0, spacing=(DX, DX), origin=corner
+    )
     print(f"charge {charge:+d}: found {found.charges}, at {found.positions} um")
     assert found.charges.tolist() == [charge]
     assert np.abs(found.positions[0] - VORTEX).max() < EXACT
@@ -78,7 +80,7 @@ for charge in (+1, -1):
 # The default ``floor=0.1`` keeps the windings where the beam is bright: the
 # dark edges of the image hold none here, but a noisy one would.
 field = cored_vortex(x, y)
-found = detect_vortices(field, smoothing=SMOOTHING, **place)
+found = detect_vortices(field, smoothing=SMOOTHING, spacing=(DX, DX), origin=corner)
 offset = np.abs(found.positions[0] - VORTEX).max()
 print(f"cored vortex: charges {found.charges}, {offset:.3f} um off")
 assert found.charges.tolist() == [1]

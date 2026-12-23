@@ -219,7 +219,7 @@ def bin_count(
     rows, cols = shape
     dy = (np.array([0, rows - 1], dtype=np.float64) - center[1]) * scale[1]
     dx = (np.array([0, cols - 1], dtype=np.float64) - center[0]) * scale[0]
-    return int(np.rint(np.sqrt((dy[:, None] ** 2 + dx[None, :] ** 2).max()))) + 1
+    return int(np.rint(np.sqrt(np.max(dy[:, None] ** 2 + dx[None, :] ** 2)))) + 1
 
 
 def radial_sum(

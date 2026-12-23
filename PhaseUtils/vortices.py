@@ -12,7 +12,7 @@ rather than from a solver.
 
 import math
 from types import ModuleType
-from typing import NamedTuple
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -154,9 +154,9 @@ def detect_vortices(
     if not all(math.isfinite(step) and step > 0 for step in spacing):
         raise ValueError(f"spacing must be finite and positive, not {spacing}")
     if kernels.find_backend(field) in (None, Backend.CPU):
-        A = np.asarray(field)
+        A: Any = np.asarray(field)
     else:
-        A = field
+        A = cast(Any, field)
     if len(A.shape) < PLANE_AXES:
         raise ValueError(
             f"detect_vortices takes planes, not a field of shape {A.shape}"

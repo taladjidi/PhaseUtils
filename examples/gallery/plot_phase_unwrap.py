@@ -18,6 +18,7 @@ and :func:`PhaseUtils.contrast.phase_fast` is compared with ``phase``.
 
 import matplotlib.pyplot as plt
 import numpy as np
+from skimage.restoration import unwrap_phase
 
 from PhaseUtils import contrast
 
@@ -155,8 +156,6 @@ assert turn_error < TURN_TOLERANCE
 # %%
 # ``phase_fast`` returns the wrapped phase at full resolution; unwrapping it
 # agrees with ``phase`` where the beam is bright, up to a constant.
-from skimage.restoration import unwrap_phase
-
 fast = unwrap_phase(np.asarray(contrast.phase_fast(im)))
 fast_error = np.abs(centred(fast) - centred(recovered))[bright].max()
 print(f"phase_fast against phase: {fast_error:.2e} rad")

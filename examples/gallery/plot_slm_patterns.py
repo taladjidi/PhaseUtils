@@ -67,7 +67,7 @@ WAVE_AMPLITUDE = 0.25
 FULL_LEVEL = 255
 
 
-def wrap(phase: np.ndarray) -> np.ndarray:
+def wrap(phase: np.ndarray | float) -> np.ndarray:
     """Return phase wrapped to (-pi, pi]."""
     return np.angle(np.exp(1j * np.asarray(phase, dtype=np.float64)))
 

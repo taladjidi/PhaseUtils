@@ -3,6 +3,8 @@
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -434,7 +436,7 @@ def test_black_hole_phase_profile(backend, ll):
 
 def test_black_hole_phase_profile_requires_r_velocity():
     with pytest.raises(TypeError):
-        black_hole_phase_profile(M, N, 0, 0)
+        black_hole_phase_profile(M, N, 0, 0)  # ty: ignore[missing-argument]  # the missing argument is the test
     with pytest.raises(ValueError):
         black_hole_phase_profile(M, N, 0, 0, r_velocity=0)
 
@@ -633,6 +635,18 @@ def test_wrapped_phase_is_pi_not_minus_pi(backend, ll):
 
 
 # Monitors (name, x, y, width, height) of the SLMscreen tests, positions in px
+# What SLMscreen uses of cv2: the fake refuses any other name
+CV2_NAMES = [
+    "WINDOW_FULLSCREEN",
+    "WINDOW_NORMAL",
+    "WND_PROP_FULLSCREEN",
+    "destroyWindow",
+    "imshow",
+    "moveWindow",
+    "namedWindow",
+    "setWindowProperty",
+    "waitKey",
+]
 FAKE_MONITORS = [
     ("HDMI-1", 0, 0, 40, 30),
     ("HDMI-11", 40, 7, 20, 10),
@@ -642,21 +656,19 @@ FAKE_MONITORS = [
 
 def fake_screen(monkeypatch) -> list:
     """Fake cv2 and screeninfo in sys.modules; return the window moves."""
-    from types import ModuleType, SimpleNamespace
-
     moves = []
-    cv2 = ModuleType("cv2")
-    cv2.WINDOW_NORMAL = cv2.WND_PROP_FULLSCREEN = cv2.WINDOW_FULLSCREEN = 0
-    cv2.namedWindow = cv2.setWindowProperty = lambda *args: None
-    cv2.imshow = cv2.waitKey = lambda *args: None
-    cv2.moveWindow = lambda name, x, y: moves.append((x, y))
-    screeninfo = ModuleType("screeninfo")
     fields = ("name", "x", "y", "width", "height")
-    screeninfo.get_monitors = lambda: [
+    monitors = [
         SimpleNamespace(**dict(zip(fields, m, strict=True))) for m in FAKE_MONITORS
     ]
+    cv2 = Mock(spec=CV2_NAMES)
+    cv2.moveWindow = lambda name, x, y: moves.append((x, y))
     monkeypatch.setitem(sys.modules, "cv2", cv2)
-    monkeypatch.setitem(sys.modules, "screeninfo", screeninfo)
+    monkeypatch.setitem(
+        sys.modules,
+        "screeninfo",
+        Mock(spec=["get_monitors"], get_monitors=lambda: monitors),
+    )
     return moves
 
 
@@ -679,7 +691,7 @@ def test_slm_screen_needs_one_match(monkeypatch, position):
     from PhaseUtils.SLM import SLMscreen
 
     moves = fake_screen(monkeypatch)
-    with pytest.raises(ConnectionError, match="HDMI-1.*HDMI-11.*DP-2"):
+    with pytest.raises(ConnectionError, match=r"HDMI-1.*HDMI-11.*DP-2"):
         SLMscreen(position)
     assert moves == []
 
@@ -793,7 +805,7 @@ SKIP_ROW_MAP = np.array([[1, 0, 1, 2], [0, 2, 1, 2]])
 @pytest.mark.parametrize(
     "diff_map",
     [DIFFUSION_MAPS[name] for name in sorted(DIFFUSION_MAPS)] + [SKIP_ROW_MAP],
-    ids=sorted(DIFFUSION_MAPS) + ["skip-row"],
+    ids=[*sorted(DIFFUSION_MAPS), "skip-row"],
 )
 def test_dithering_wraps_the_error_ring(diff_map):
     """Tall enough to reuse libphaseutils_cpu's ring of error rows (128 rows

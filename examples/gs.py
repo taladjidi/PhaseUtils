@@ -1,9 +1,10 @@
 import matplotlib.pyplot as plt
-from matplotlib import colors
 import numpy as np
-from PhaseUtils.SLM import grating
+from matplotlib import colors
 from PIL import Image
 from tqdm import tqdm
+
+from PhaseUtils.SLM import grating
 
 harambe = np.array(Image.open("harambe.png"))[:, :, 0].astype(np.float64)
 kitty = np.array(Image.open("kitty.tif")).astype(np.float64)
@@ -25,9 +26,7 @@ angle_y = np.cos(theta * np.pi / 180) * grat.shape[0] / slm_pitch
 Y, X = np.mgrid[0 : grat.shape[0], 0 : grat.shape[1]]
 # circle
 filt = (
-    np.hypot(
-        X - (grat.shape[1] // 2 + angle_x), Y - (grat.shape[0] // 2 + angle_y)
-    )
+    np.hypot(X - (grat.shape[1] // 2 + angle_x), Y - (grat.shape[0] // 2 + angle_y))
     < np.hypot(angle_x, angle_y) / 2
 )
 

@@ -40,4 +40,6 @@ def host(A):
     """Return a numpy, cupy or MLX array as numpy."""
     from PhaseUtils.kernels import find_backend, kernels_of
 
-    return kernels_of(find_backend(A)).to_host(A)
+    backend = find_backend(A)
+    assert backend is not None, f"not an array of a known library: {type(A)}"
+    return kernels_of(backend).to_host(A)

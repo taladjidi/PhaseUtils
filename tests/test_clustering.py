@@ -38,7 +38,7 @@ def brute_dipoles(xs, ys, q):
     while True:
         pairs = []
         for i in alive:
-            d, j = (
+            _, j = (
                 min(
                     (math.hypot(xs[i] - xs[k], ys[i] - ys[k]), k)
                     for k in alive
@@ -48,7 +48,7 @@ def brute_dipoles(xs, ys, q):
                 else (math.inf, -1)
             )
             if j > i and q[i] != q[j]:
-                d2, j2 = min(
+                _, j2 = min(
                     (math.hypot(xs[j] - xs[k], ys[j] - ys[k]), k)
                     for k in alive
                     if k != j

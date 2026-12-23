@@ -210,7 +210,9 @@ def test_vortex_placement_is_independent_of_the_field_scale(dtype, backend):
     for scale in FIELD_SCALES:
         got = on_grid(backend, (base * scale).astype(dtype), SPACING, origin, floor=0)
         assert got.charges.tolist() == [1]
-        np.testing.assert_allclose(got.positions, ref.positions, rtol=0, atol=1e-4 * SPACING)
+        np.testing.assert_allclose(
+            got.positions, ref.positions, rtol=0, atol=1e-4 * SPACING
+        )
         np.testing.assert_allclose(got.positions[0], (x0, y0), rtol=0, atol=atol)
 
 

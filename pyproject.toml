@@ -82,13 +82,19 @@ sdist.exclude = [
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { file = "native/**/*" }]
 
-# The device libraries are optional extras, absent from most environments.
+# optional: a device backend's package or the slm extra may not be installed
 [tool.ty.analysis]
-replace-imports-with-any = ["cupy", "cupyx", "cupyx.**"]
+replace-imports-with-any = ["cv2", "screeninfo", "cupy", "cupyx", "cupyx.**", "mlx.**"]
 
 [tool.ruff]
 line-length = 88
 target-version = "py310"
+
+[tool.ruff.lint]
+# explicit, so that a ruff upgrade does not change what is checked
+select = ["B", "E4", "E7", "E9", "F", "I", "RUF", "UP"]
+# B905 (zip without strict): every zip here is of equal lengths by construction
+ignore = ["B905"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

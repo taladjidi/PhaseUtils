@@ -44,7 +44,14 @@ Every per-frame function (`im_osc_fast`, `im_osc_fast_t`, `phase_fast`, `contr_f
 from PhaseUtils.kernels import Backend
 from PhaseUtils.live import Live, Ring, Stage
 
-live = Live(Ring.of(buffer), Backend.CUDA, center=(540, 960), radius=480, pitch=3.45e-6, smoothing=2 * 3.45e-6)
+live = Live(
+    Ring.of(buffer),
+    Backend.CUDA,
+    center=(540, 960),
+    radius=480,
+    pitch=3.45e-6,
+    smoothing=2 * 3.45e-6,
+)
 loaded = live.load(0)
 for slot in range(1, slots):
     following = live.load(slot)  # uploads while this frame is computed

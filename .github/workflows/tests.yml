@@ -10,6 +10,19 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    env:
+      UV_PYTHON: "3.10"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2  # no floating major tag
+        with:
+          enable-cache: true
+      - run: uv sync --group dev --group examples --extra plot --extra contrast
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ty check
   test:
     strategy:
       fail-fast: false

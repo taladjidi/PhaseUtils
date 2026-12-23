@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Created by Tangui Aladjidi at 19/03/2021
 """
@@ -195,9 +194,7 @@ class SLMscreen:
             self.name = name
             cv2.namedWindow(name, cv2.WINDOW_NORMAL)
             cv2.moveWindow(name, monitor.x, monitor.y)
-            cv2.setWindowProperty(
-                name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN
-            )
+            cv2.setWindowProperty(name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
             self.update(np.ones((self.resY, self.resX), dtype=np.uint8))
 
     def update(self, A: np.ndarray, delay: int = 1):
@@ -209,9 +206,7 @@ class SLMscreen:
         """
         import cv2
 
-        assert (
-            A.dtype == np.uint8
-        ), "Only 8 bits patterns are supported by the SLM !"
+        assert A.dtype == np.uint8, "Only 8 bits patterns are supported by the SLM !"
         cv2.imshow(self.name, A)
         cv2.waitKey(1 + delay)
 
@@ -275,8 +270,7 @@ def _check_cal_value(cal_value: float) -> None:
     """Raise ValueError unless 0 < cal_value <= UINT8_MAX (no uint8 wrap)."""
     if not 0 < cal_value <= UINT8_MAX:
         raise ValueError(
-            f"cal_value must be in (0, {UINT8_MAX}] for uint8 patterns, "
-            f"got {cal_value}"
+            f"cal_value must be in (0, {UINT8_MAX}] for uint8 patterns, got {cal_value}"
         )
 
 
@@ -1019,7 +1013,8 @@ def hyberbolic_tangent_2d(
     y = y - m / 2.0 + pos[1]
     c, s = math.cos(angle), math.sin(angle)
     jump = dev.xp.tanh(
-        dev.xp.sqrt(_square(c * x + s * y) + _square(c * x - s * y)) / (math.sqrt(2) * xi)
+        dev.xp.sqrt(_square(c * x + s * y) + _square(c * x - s * y))
+        / (math.sqrt(2) * xi)
     )
     return 1 - contrast + contrast * jump
 

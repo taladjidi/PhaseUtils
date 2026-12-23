@@ -1,6 +1,7 @@
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 from PIL import Image
+
 from PhaseUtils import SLM
 
 # Small example of dithering and low pass filtering in the
@@ -33,7 +34,7 @@ ims.append(ax[1, 0].imshow(im_lp, cmap="gray", interpolation="none"))
 ax[1, 0].set_title("Low Pass Filtered Image")
 ims.append(ax[1, 1].imshow(err, cmap="seismic", interpolation="none"))
 ax[1, 1].set_title(
-    f"Error : MSE = {mse*1e2:.3f} % / max = {np.abs(err).max()*1e2:.2f} %"
+    f"Error : MSE = {mse * 1e2:.3f} % / max = {np.abs(err).max() * 1e2:.2f} %"
 )
 for i, a in enumerate(ax.flat):
     fig.colorbar(ims[i], ax=a, shrink=0.6)

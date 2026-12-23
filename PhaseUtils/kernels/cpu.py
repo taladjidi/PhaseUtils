@@ -8,7 +8,7 @@ loaded on first use, not on import.
 
 import ctypes
 import functools
-from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import scipy.fft
@@ -38,7 +38,7 @@ _NATIVE_STATUS = {
 }
 
 
-def bind(name: str, *argtypes) -> Callable:
+def bind(name: str, *argtypes) -> Any:
     """Return the library's function ``name``, typed for ctypes, returning a status."""
     # indexing gives each caller its own function object: getattr's is shared, and
     # retyping it while another thread converts its arguments crashes
