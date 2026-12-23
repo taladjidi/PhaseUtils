@@ -1,7 +1,7 @@
 import matplotlib.pyplot as plt
 from matplotlib import colors
 import numpy as np
-from PhaseUtils.SLM import phase_amplitude, grating
+from PhaseUtils.SLM import grating
 from PIL import Image
 from tqdm import tqdm
 
@@ -14,7 +14,7 @@ Y -= harambe.shape[0] // 2
 # phi_target = 0.2*X
 phi_target = np.ones(harambe.shape)
 i_target = harambe / np.nanmax(harambe)
-a_target = np.sqrt(harambe)
+a_target = np.sqrt(i_target)
 theta = 90
 slm_pitch = 8
 grat = grating(harambe.shape[0], harambe.shape[1], theta=theta, pitch=slm_pitch)

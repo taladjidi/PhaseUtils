@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        python-version: ["3.10", "3.13"]
+    runs-on: ${{ matrix.os }}
+    env:
+      MPLBACKEND: Agg
+      UV_PYTHON: ${{ matrix.python-version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2  # no floating major tag
+        with:
+          enable-cache: true
+      - run: uv sync --group dev --extra plot --extra contrast
+      - run: uv run --no-sync pytest -q

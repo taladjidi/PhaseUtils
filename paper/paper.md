@@ -25,10 +25,12 @@ bibliography: paper.bib
 Off-axis interferometry is a powerful technique that allows full-field retrieval from interferograms [@lieblingComplexwaveRetrievalSingle2004]
 [@verrierOffaxisDigitalHologram2011].
 Based on the deconvolution of the inteferograms using Fourier transforms, it allows live monitoring of optical fields.
-It comprises of three utilities `contrast`, `velocity` and `SLM`:
+It comprises of five utilities `contrast`, `velocity`, `vortices`, `live` and `SLM`:
 
 - `contrast` is focused on the retrieval of the phase.
 - `velocity` is focused on the processing of the complex field.
+- `vortices` detects and clusters the vortices of the field.
+- `live` retrieves the phase and these observables live from a camera's ring buffer.
 - `SLM` provides a performant, platform independant window-based tool to control spatial light modulators such as liquid crystal spatial light modulators (LCOS SLM) or digital micro-mirror devices (DMD).
 
 # Statement of need
@@ -50,7 +52,7 @@ This utility was inspired by [@sebastien_m_popoff_2017_293042] and implements th
 Since it functions by instantiating a graphical window, it can be used for any spatial light modulator that is recognized as a screen.
 It also extends the simple control functionality with all of the relevant functions to
 generate arbitrary states of light using these modulators.
-These functions use JIT compilation with `numba` for optimal performance to allow for fast live control.
+These functions run as compiled C++, CUDA and Metal kernels to allow for fast live control.
 
 # Acknowledgements
 

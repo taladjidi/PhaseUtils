@@ -77,8 +77,9 @@ def monitor_fourier_fringes(cam: Any) -> None:
 
 def monitor_phase(cam: Any):
     """Displays a pop up window to monitor in live the phase"""
-    frame = cam.capture().astype(np.float32)
-    im_fringe = contrast.im_osc_fast_t(frame, cont=False)
+    _, frame = cam.read()
+    frames = np.array(frame, dtype=np.float32)
+    im_fringe = contrast.im_osc_fast_t(frames, cont=False)
     phase = contrast.angle_fast(im_fringe)
     cont = im_fringe.real * im_fringe.real + im_fringe.imag * im_fringe.imag
     fig, ax = plt.subplots(1, 2)
@@ -99,8 +100,8 @@ def monitor_phase(cam: Any):
         Args:
             i (int): Counter from the animate function
         """
-        frame = cam.capture_video_frame()
-        im_fringe[:, :] = contrast.im_osc_fast_t(frame, cont=False)
+        _, frames[:, :] = cam.read()
+        im_fringe[:, :] = contrast.im_osc_fast_t(frames, cont=False)
         phase[:, :] = contrast.angle_fast(im_fringe)
         cont[:, :] = im_fringe.real * im_fringe.real + im_fringe.imag * im_fringe.imag
         im0.set_data(phase)
@@ -112,7 +113,6 @@ def monitor_phase(cam: Any):
         fig, animate, interval=0, blit=True, cache_frame_data=False
     )
     plt.show(block=True)
-    cam.stop_video_capture()
 
 
 def monitor_fourier_space(cam: any) -> None:
@@ -191,14 +191,14 @@ def monitor_abs_speed(cam: Any, y_range: int, r_calib=0.08 * 2) -> tuple:
     unwr_phase = np.unwrap(phase, axis=0)
     mean_uwr_phase = np.mean(
         unwr_phase[
-            cut_y - y_range // 2 : cut_y + y_range // 2,
+            cut_y - y_range // 2 : cut_y - y_range // 2 + y_range,
             cut_x - mean_range // 2 : cut_x + mean_range // 2,
         ],
         axis=1,
     )
     mean_dens = np.mean(
         cont[
-            cut_y - y_range // 2 : cut_y + y_range // 2,
+            cut_y - y_range // 2 : cut_y - y_range // 2 + y_range,
             cut_x - mean_range // 2 : cut_x + mean_range // 2,
         ],
         axis=1,
@@ -214,7 +214,7 @@ def monitor_abs_speed(cam: Any, y_range: int, r_calib=0.08 * 2) -> tuple:
     divider2 = make_axes_locatable(ax2)
     cax2 = divider2.append_axes("right", size="5%", pad=0.05)
 
-    x_axis = np.arange(-y_range // 2, y_range // 2) * r_calib
+    x_axis = (np.arange(y_range) - y_range // 2) * r_calib
     (im0,) = ax0.plot(x_axis, mean_dens)
     (im1,) = ax1.plot(x_axis, speed)
     im2 = ax2.imshow(cont, cmap="inferno")

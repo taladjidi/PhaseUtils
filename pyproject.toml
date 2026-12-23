@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "PhaseUtils"
-version = "1.0.0"
+version = "2.0.0"
 description = "A package containing all the relevant utilities to process phase data of optical fields."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,7 +16,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
-    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -39,7 +38,7 @@ cuda = ["cupy-cuda13x; sys_platform == 'linux'"]
 metal = ["mlx; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [project.urls]
-Repository = "https://github.com/Quantum-Optics-LKB/PhaseUtils"
+Repository = "https://github.com/taladjidi/PhaseUtils"
 
 [dependency-groups]
 dev = ["pytest", "ruff", "ty"]
@@ -68,7 +67,7 @@ build-dir = "build/{wheel_tag}"
 wheel.py-api = "py3"
 wheel.packages = ["PhaseUtils"]
 # An allow-list: the package, the native sources and the files the build
-# reads (tex/, assets/, paper/ and examples/ made the sdist 33 MB).
+# reads (assets/, paper/ and examples/ made the sdist large).
 sdist.exclude = [
     "/*",
     "!/PhaseUtils",

@@ -3,6 +3,8 @@
 
 ## Installation
 
+Installing compiles the C++ library with CMake and needs a C++20 compiler.
+
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
@@ -42,12 +44,13 @@ Every per-frame function (`im_osc_fast`, `im_osc_fast_t`, `phase_fast`, `contr_f
 from PhaseUtils.kernels import Backend
 from PhaseUtils.live import Live, Ring, Stage
 
-live = Live(Ring.of(buffer), Backend.CUDA, center=(540, 960), radius=480, pitch=3.45e-6)
+live = Live(Ring.of(buffer), Backend.CUDA, center=(540, 960), radius=480, pitch=3.45e-6, smoothing=2 * 3.45e-6)
 loaded = live.load(0)
 for slot in range(1, slots):
     following = live.load(slot)  # uploads while this frame is computed
     frame = live.process(loaded, Stage.PHASE)
     loaded = following
+frame = live.process(loaded, Stage.PHASE)  # the last loaded frame
 live.close()
 ```
 
@@ -64,13 +67,13 @@ The last function is especially useful since transforming the field instead of i
 ## `SLM.py`
 
 A small utility to display a borderless window to control SLM and DMD's in display mode. 
-The `phase_amplitude` function allows to display a modulated grating allowing to control phase and intensity of a beam according to the technique presented in [this paper](https://opg.optica.org/abstract.cfm?URI=ao-42-11-2003).
+The `phase_amplitude` function allows to display a modulated grating allowing to control phase and intensity of a beam according to the technique presented in [this paper](https://doi.org/10.1364/OL.38.003546).
 
-Its array functions (`phase_amplitude`, `phase_only`, `inv_sinc`, `grating`, `error_diffusion_dithering` and the pattern generators) run where the arrays are and return arrays of the same kind: numpy, cupy or MLX. The generators, which take sizes rather than arrays, take a keyword `backend=Backend.CUDA` or `Backend.METAL` (`from PhaseUtils.kernels import Backend`). `phase_amplitude` and `phase_only` are float32 CUDA and Metal kernels on the devices (under 1 ms at 1920x1200). `error_diffusion_dithering` runs its rows in parallel in C++ (`native/cpu`), bit for bit the sequential scan; device images are dithered there and copied back. It returns a new array and leaves its input unchanged. `bench/slm.py` times them.
+Its array functions (`phase_amplitude`, `phase_only`, `inv_sinc`, `grating`, `error_diffusion_dithering` and the pattern generators) run where the arrays are and return arrays of the same kind: numpy, cupy or MLX. The generators, which take sizes rather than arrays, take a keyword `backend=Backend.CUDA` or `Backend.METAL` (`from PhaseUtils.kernels import Backend`). `phase_amplitude` and `phase_only` are float32 CUDA and Metal kernels on the devices (under 1 ms at 1920x1200). `error_diffusion_dithering` runs its rows in parallel in C++ (`native/cpu`), bit for bit the sequential scan; device images are dithered there and copied back. It returns a new array and leaves its input unchanged. On the CPU, `phase_amplitude`, `phase_only`, `inv_sinc` and `grating` run in C++. `bench/slm.py` times them.
 
 ## `velocity.py`
 
-A set of utilities to study 2D turbulence in fluids of light. The main code is `velocity.py` which contains all utilities to analyze the phase of the fluid in order to retrieve the velocity fields, detect vortices and cluster them in order to extract useful statistical properties. The code can be easily adapted to a wider variety of physical situations since it only relies on the information given by a 2D velocity field.
+A set of utilities to study 2D turbulence in fluids of light. `velocity.py` analyzes the phase of the fluid to retrieve the velocity fields, and `vortices.py` detects and clusters the vortices, in order to extract useful statistical properties. The code can be easily adapted to a wider variety of physical situations since it only relies on the information given by a 2D velocity field.
 
 ### How does it work ?
 
@@ -79,18 +82,16 @@ The code contains three main routines :
 - `vortices.detect_vortices` to detect vortices
 - `vortices.classify_vortices` to sort vortices into dipoles and clusters of same sign vortices.
 
-A sample phase front is in `examples/v500_1_phase.txt`.
-
 ### Velocity fields 
 
 ![v_inc](assets/v_inc.png)
-In the context of fluids of light, one can define the speed of the fluid as the gradient of its phase : if $E = E_0 e^{i\phi}$ then the speed of the fluid in the transverse plane is simply $v =k_0 \nabla_\perp \phi$ (with $k_0$ the wavenumber and $\nabla_\perp = \partial_x+\partial_y$).\
-The function `velocity` computes this from a phase $\phi$ or from the field itself, as numpy, cupy or MLX arrays (the result is on the input's library, in float32): each step between neighbouring pixels is the phase difference wrapped into $[-\pi, \pi]$, so a plane wave $e^{i(k_x x + k_y y)}$ gives exactly $v = +(k_x, k_y)$, with $x$ along the columns and $y$ along the rows.\
+In the context of fluids of light, the speed of the fluid in the transverse plane is the gradient of its phase over the wavenumber: if $E = E_0 e^{i\phi}$ then $v = \nabla_\perp \phi / k_0$, with $\nabla_\perp = (\partial_x, \partial_y)$ and $k_0$ the wavenumber.\
+The function `velocity` returns the gradient of the phase, the vector $(\partial_x \phi, \partial_y \phi)$, with no $k_0$ factor (the fluid's speed is that over $k_0$). It takes a phase $\phi$ or the field itself, as numpy, cupy or MLX arrays (the result is on the input's library, in float32): each step between neighbouring pixels is the phase difference wrapped into $[-\pi, \pi]$, so a plane wave $e^{i(k_x x + k_y y)}$ gives exactly $v = +(k_x, k_y)$, with $x$ along the columns and $y$ along the rows.\
 From this, the function `helmholtz_decomp` retrieves the compressible and incompressible flows using the Helmholtz decomposition.
 
 ### Vortex detection
 ![vortex](assets/vortex_detection.png)
-`detect_vortices(field)` takes a complex field (a phase map is `np.exp(1j * phase)`) and counts the winding of its phase round each plaquette of 4 neighbouring pixels: if a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://www.google.com/url?sa=t&rct=j&q=&esrc=s&source=web&cd=&cad=rja&uact=8&ved=2ahUKEwjB9qyC27D6AhWKZMAKHQNuD8gQFnoECBUQAQ&url=https%3A%2F%2Fopg.optica.org%2Fabstract.cfm%3Furi%3Doe-20-5-4988&usg=AOvVaw1tuvDn9DdnRWvQxqjd1SVL).\
+`detect_vortices(field)` takes a complex field (a phase map is `np.exp(1j * phase)`) and counts the winding of its phase round each plaquette of 4 neighbouring pixels: if a pixel is in the position $i, j$, then $\sum_{i,i+1, j, j+1}\nabla\phi_{i,j}= m2\pi,~m\in\mathbf{Z}$ [as explained here](https://doi.org/10.1364/OE.20.004988).\
 A winding is kept where the intensity, averaged over a box of side `2 smoothing` about it, is at least `floor` times the plane's mean, which drops the singularities of the dark noise. Each vortex is placed at the zero of the field's bilinear interpolant on its plaquette, in pixels with x along the columns (or in the units of `spacing`, from `origin`). The box is clipped to the plane, or wraps with `periodic=True`, which also keeps the windings across the edges.\
 It runs where the field is: C++ (`native/cpu`, built by `uv sync`) for numpy, CUDA for cupy and Metal for MLX, in complex64, and returns arrays of the same kind (positions in float32 on MLX), ready for `classify_vortices`.
 
@@ -111,7 +112,7 @@ The CPU and CUDA compare distances as `dx * dx + dy * dy` in float64 and agree i
 
 An overview is presented within the `examples/demo_contrast.ipynb` Jupyter notebook.
 It explains the principles of off-axis holography.
-A sample of real phase data is given `v500_1_phase.txt` : a 1024 by 1024 array that contains 2981 vortices.
+The CUDA tests are run by hand on a CUDA machine, the CI has none.
 
 ## License
 
