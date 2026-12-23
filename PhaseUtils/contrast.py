@@ -26,6 +26,10 @@ FFT_WORKERS = -1
 # 1, so that the frame is not divided by its dark edges (Superfluidity
 # super_git/scan_k_tur_setup.py compute_phase, the owner's convention).
 REFERENCE_FLOOR = 1e-2
+# im_osc's blob is a fringe if the smoothed spectrum it keeps peaks at this many
+# times the spectrum's median or more. Measured on synthetic frames, 512x512 to
+# 512x2048: at least 162 for a blob on the fringe, at most 7 for 3 in 4 others.
+SIGNAL_FLOOR = 20.0
 
 
 def gauss_fit(x, waist, mean) -> Any:
@@ -112,8 +116,28 @@ def _profiles(im) -> tuple[np.ndarray, np.ndarray]:
     return out_x / np.max(out_x), out_y / np.max(out_y)
 
 
+def _fit_profile(profile: np.ndarray) -> tuple[tuple[float, float], float]:
+    """Fit gauss_fit to a profile of maximum 1.
+
+    Args:
+        profile (np.ndarray): The 1D profile.
+
+    Returns:
+        tuple: ((waist, centre), standard error of the waist), in px.
+    """
+    # exp(-2 x^2 / w^2) > exp(-1/2) for |x| < w / 2: w pixels
+    start = [np.sum(profile > np.exp(-0.5)), np.argmax(profile)]
+    popt, pcov = optimize.curve_fit(
+        gauss_fit, np.arange(profile.size), profile, p0=start, maxfev=3200
+    )
+    return (abs(popt[0]), popt[1]), np.sqrt(pcov[0, 0])
+
+
 def centre(im, truncate: bool = True) -> tuple:
     """Fits the center of the image using gaussian fitting
+
+    The fit has no offset term, so a camera pedestal biases it: subtract the
+    pedestal first.
 
     Args:
         im (Any): The image to fit, any backend; the fit runs on the host
@@ -122,19 +146,8 @@ def centre(im, truncate: bool = True) -> tuple:
         Tuple(int): The coordinates of the fitted center.
     """
     out_x, out_y = _profiles(im)
-
-    absc = np.linspace(0, im.shape[1] - 1, im.shape[1])
-    ordo = np.linspace(0, im.shape[0] - 1, im.shape[0])
-    p0x = np.argmax(out_x)
-    p0y = np.argmax(out_y)
-    ptot, pcov = optimize.curve_fit(
-        gauss_fit, absc, out_x, p0=[p0x, len(absc) // 2], maxfev=3200
-    )
-    centre_x = ptot[1]
-    ptot, pcov = optimize.curve_fit(
-        gauss_fit, ordo, out_y, p0=[p0y, len(ordo) // 2], maxfev=3200
-    )
-    centre_y = ptot[1]
+    (_, centre_x), _ = _fit_profile(out_x)
+    (_, centre_y), _ = _fit_profile(out_y)
     if truncate:
         centre_x = int(centre_x)
         centre_y = int(centre_y)
@@ -144,6 +157,9 @@ def centre(im, truncate: bool = True) -> tuple:
 def waist(im, plot=False) -> tuple[float, float]:
     """Fits the waist of the image using gaussian fitting
 
+    The fit has no offset term, so a camera pedestal biases it: subtract the
+    pedestal first.
+
     Args:
         im (Any): The image to fit, any backend; the fit runs on the host
 
@@ -151,32 +167,22 @@ def waist(im, plot=False) -> tuple[float, float]:
         Tuple(float): The fitted waists along x and y.
     """
     out_x, out_y = _profiles(im)
-
-    absc = np.linspace(0, im.shape[1] - 1, im.shape[1])
-    ordo = np.linspace(0, im.shape[0] - 1, im.shape[0])
-    poptx, pcov = optimize.curve_fit(
-        gauss_fit, absc, out_x, p0=[100, len(absc) // 2], maxfev=3200
-    )
-    waist_x = poptx[0]
-    perrx = np.sqrt(np.diag(pcov))[0]
-    popty, pcov = optimize.curve_fit(
-        gauss_fit, ordo, out_y, p0=[100, len(ordo) // 2], maxfev=3200
-    )
-    waist_y = popty[0]
-    perry = np.sqrt(np.diag(pcov))[0]
+    (waist_x, centre_x), perrx = _fit_profile(out_x)
+    (waist_y, centre_y), perry = _fit_profile(out_y)
     if plot:
         import matplotlib.pyplot as plt
 
+        absc, ordo = np.arange(out_x.size), np.arange(out_y.size)
         fig, ax = plt.subplots(1, 2)
         ax[0].plot(absc, out_x)
         tex = r"$w_x$"
         pm = r"$\pm$"
         lab = f"{tex} = {waist_x:.1f} {pm} {perrx:.1f}"
-        ax[0].plot(absc, gauss_fit(absc, *poptx), ls="--", label=lab)
+        ax[0].plot(absc, gauss_fit(absc, waist_x, centre_x), ls="--", label=lab)
         ax[1].plot(ordo, out_y)
         tex = r"$w_y$"
         lab = f"{tex} = {waist_y:.1f} {pm} {perry:.1f}"
-        ax[1].plot(ordo, gauss_fit(ordo, *popty), ls="--", label=lab)
+        ax[1].plot(ordo, gauss_fit(ordo, waist_y, centre_y), ls="--", label=lab)
         ax[0].legend()
         ax[1].legend()
         plt.show(block=False)
@@ -272,6 +278,52 @@ def _continuous(im_fft, shape: tuple[int, int], radius: float):
     return kernels.irfft2(im_fft * _dc_disk(found, im_fft.shape[-2:], radius), shape)
 
 
+def _fringe_blob(
+    fft_filt: np.ndarray, mask_cont: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray]]:
+    """im_osc's fringe spot: the largest blob of the spectrum's log gradient.
+
+    Returns:
+        tuple: (mask of the bins to remove, (row, column) of the spot's
+            centroid, (y, x) pixels of its contour).
+    """
+    from skimage import filters, measure, morphology
+    from skimage.segmentation import clear_border, flood
+
+    dbl_gradient = np.log(
+        np.abs(np.gradient(fft_filt, axis=0)) + np.abs(np.gradient(fft_filt, axis=1))
+    )
+    m_value = np.nanmean(dbl_gradient[dbl_gradient != -np.inf])
+    dbl_gradient[mask_cont] = m_value
+    dbl_gradient_int = (2**16 * (dbl_gradient / np.nanmax(dbl_gradient))).astype(
+        np.uint16
+    )
+    mask = dbl_gradient_int > filters.threshold_otsu(dbl_gradient_int)
+    mask = morphology.remove_small_objects(mask, 1)
+    mask = morphology.remove_small_holes(mask, 1)
+    mask = clear_border(mask)
+    mask = morphology.remove_small_holes(mask, 1, connectivity=2)
+    labels = measure.label(mask)
+    props = measure.regionprops(labels)
+    if not props:
+        raise ValueError(
+            "no fringe spot in the spectrum: give the carrier to im_osc_fast instead"
+        )
+    spot = max(props, key=lambda prop: prop.area)
+    y, x = measure.find_contours(labels == spot.label, 0.5)[0].T.astype(int)
+    outline = np.zeros(fft_filt.shape)
+    outline[y, x] = 1
+    removed = flood(outline, (y[0] + 1, x[0] + 1), connectivity=1)
+    return removed, np.round(spot.centroid).astype(int), (y, x)
+
+
+def _band_disk(shape, center, radius):
+    """Open disk about a bin of an rfft2 spectrum, its rows periodic."""
+    rows = np.arange(shape[0])[:, None] - center[0]
+    rows = (rows + shape[0] // 2) % shape[0] - shape[0] // 2
+    return np.hypot(rows, np.arange(shape[1]) - center[1]) < radius
+
+
 @_on_host
 def im_osc(
     im: np.ndarray,
@@ -283,7 +335,12 @@ def im_osc(
     """Separates the continuous and oscillating components of an image using
     Fourier filtering.
     Automatically detects the oscillating component in Fourier space: the
-    fringe peak must lie outside the disk of radius Ny // 4 around DC.
+    fringe peak must lie outside the disk of radius Ny // 4 around DC. The
+    carrier is the largest blob of the spectrum's log gradient. The blob is
+    noise when its filter removes its own centroid, or keeps nothing above
+    SIGNAL_FLOOR times the spectrum's median: the carrier is then the brightest
+    bin outside the disk, with a disk of radius min(Ny, Nx) // 4 about it, and
+    ``big`` is ignored.
 
     For an interferogram ``I = |E_ref exp(-i k_c.r) + E|^2`` with k_c in the
     upper half of the rfft2 spectrum, the oscillating component is
@@ -298,58 +355,31 @@ def im_osc(
     :return np.ndarray: The oscillating component of the image, or both
         components
 
+    Raises:
+        ValueError: If there is no fringe spot in the spectrum.
     """
-    from skimage import filters, measure, morphology
-    from skimage.segmentation import clear_border, flood
-
     im = im.astype(np.float32)
     im_fft = fft.rfft2(im, workers=FFT_WORKERS)
     im_fft_orig = im_fft.copy()
     im_fft_fringe = np.zeros(im.shape, dtype=np.complex64)
     fft_filt = gaussian_filter(np.abs(im_fft), 1e-3 * im_fft.shape[0])
     mask_cont = _dc_disk_mask(im_fft.shape, im.shape[0] // 4)
-    im_cont = fft.irfft2(im_fft * mask_cont, s=im.shape, workers=FFT_WORKERS)
-    dbl_gradient = np.log(
-        np.abs(np.gradient(fft_filt, axis=0)) + np.abs(np.gradient(fft_filt, axis=1))
-    )
-    m_value = np.nanmean(dbl_gradient[dbl_gradient != -np.inf])
-    dbl_gradient[mask_cont] = m_value
-    dbl_gradient_int = (2**16 * (dbl_gradient / np.nanmax(dbl_gradient))).astype(
-        np.uint16
-    )
-    threshold = filters.threshold_otsu(dbl_gradient_int)
-    mask = dbl_gradient_int > threshold
-    mask = morphology.remove_small_objects(mask, 1)
-    mask = morphology.remove_small_holes(mask, 1)
-    mask = clear_border(mask)
-    mask = morphology.remove_small_holes(mask, 1, connectivity=2)
-    labels = measure.label(mask)
-    props = measure.regionprops(labels, dbl_gradient_int)
-    # takes the spot with the maximum area
-    areas = [prop.area for prop in props]
-    maxi_area = np.where(areas == max(areas))[0][0]
-    label_osc = props[maxi_area].label
-    center_osc = np.round(props[maxi_area].centroid).astype(int)
-    contour_osc = measure.find_contours(labels == label_osc, 0.5)[0]
-    y, x = contour_osc.T
-    y = y.astype(int)
-    x = x.astype(int)
-    mask_osc = np.zeros(im_fft.shape)
-    mask_osc[y, x] = 1
-    mask_osc_flood = flood(mask_osc, (y[0] + 1, x[0] + 1), connectivity=1)
+    if cont:
+        im_cont = fft.irfft2(im_fft * mask_cont, s=im.shape, workers=FFT_WORKERS)
+    removed, center_osc, (y, x) = _fringe_blob(fft_filt, mask_cont)
+    kept_peak = np.max(fft_filt, initial=0, where=~(removed | mask_cont))
     r_osc = None
-    if big:
-        # r_osc = min(center_osc)
-        r_osc = 1.9 * np.max(
-            [
-                [np.hypot(x[i] - x[j], y[i] - y[j]) for j in range(len(x))]
-                for i in range(len(x))
-            ]
-        )
-        mask_osc_flood = cache(
+    if kept_peak < SIGNAL_FLOOR * np.median(fft_filt) or removed[tuple(center_osc)]:
+        # the blob is noise: the fringe peak is the brightest bin
+        brightest = np.argmax(np.where(mask_cont, 0, fft_filt))
+        center_osc = np.array(np.unravel_index(brightest, fft_filt.shape))
+        removed = mask_cont | ~_band_disk(im_fft.shape, center_osc, min(im.shape) // 4)
+    elif big:
+        r_osc = 1.9 * np.hypot(x[:, None] - x, y[:, None] - y).max()
+        removed = cache(
             r_osc, out=False, center=(center_osc[1], center_osc[0]), nb_pix=im_fft.shape
         )
-    im_fft[mask_osc_flood] = 0
+    im_fft[removed] = 0
 
     # bring osc part to center to remove tilt
     im_fft = np.roll(
@@ -357,21 +387,20 @@ def im_osc(
         (im_fft.shape[0] // 2 - center_osc[0], im_fft.shape[1] // 2 - center_osc[1]),
         axis=(-2, -1),
     )
-    im_fft_fringe[
-        :, im_fft.shape[1] // 2 : im_fft_fringe.shape[1] // 2 + im_fft.shape[1] // 2 + 1
-    ] = im_fft
-    im_fringe = fft.ifft2(np.fft.fftshift(im_fft_fringe), workers=FFT_WORKERS)
+    left = im.shape[1] // 2 - im_fft.shape[1] // 2
+    im_fft_fringe[:, left : left + im_fft.shape[1]] = im_fft
+    im_fringe = fft.ifft2(np.fft.ifftshift(im_fft_fringe), workers=FFT_WORKERS)
     im_fringe = exp_angle_fast_scalar(
         im_fringe, im_fringe[im.shape[0] // 2, im.shape[1] // 2]
     )
     if plot:
-        _plot_im_osc(im, im_fft_orig, im_fft, im_fringe, (x, y), center_osc, r_osc)
+        _plot_im_osc(im, im_fft_orig, im_fft, im_fringe, removed, center_osc, r_osc)
     if cont:
         if return_mask:
-            return im_cont, im_fringe, mask_osc_flood, center_osc
+            return im_cont, im_fringe, removed, center_osc
         return im_cont, im_fringe
     if return_mask:
-        return im_fringe, mask_osc_flood, center_osc
+        return im_fringe, removed, center_osc
     return im_fringe
 
 
@@ -380,7 +409,7 @@ def _plot_im_osc(
     im_fft_orig: np.ndarray,
     im_fft: np.ndarray,
     im_fringe: np.ndarray,
-    contour: tuple[np.ndarray, np.ndarray],
+    removed: np.ndarray,
     center_osc: np.ndarray,
     r_osc: float | None,
 ) -> None:
@@ -391,7 +420,7 @@ def _plot_im_osc(
         im_fft_orig (np.ndarray): Its rfft2 spectrum.
         im_fft (np.ndarray): The filtered spectrum, fringe peak at the centre.
         im_fringe (np.ndarray): The recovered field.
-        contour (tuple): (x, y) pixel coordinates of the fringe peak contour.
+        removed (np.ndarray): True on the bins the filter removes.
         center_osc (np.ndarray): (row, column) of the fringe peak.
         r_osc (float | None): Radius of the big filter, None when not used.
     """
@@ -403,14 +432,13 @@ def _plot_im_osc(
     fig.colorbar(im0, ax=ax[0])
     im1 = ax[1].imshow(np.log10(np.abs(im_fft_orig) + 1e-15))
     fig.colorbar(im1, ax=ax[1])
-    ax[1].plot(*contour, color="r", ls="--", label="Oscillating")
+    ax[1].contour(removed, [0.5], colors="r", linestyles="--")
     if r_osc is not None:
         circle_big = plt.Circle(
             (center_osc[1], center_osc[0]), r_osc, color="r", fill=False
         )
         ax[1].add_patch(circle_big)
     ax[1].set_title("Fourier space")
-    ax[1].legend()
     im2 = ax[2].imshow(np.log10(np.abs(im_fft) + 1e-15))
     fig.colorbar(im2, ax=ax[2])
     ax[2].set_title("Filtered Fourier signal")
@@ -437,9 +465,7 @@ def contr(im: np.ndarray) -> np.ndarray:
 
 
 @_on_host
-def phase(
-    im: np.ndarray, plot: bool = False, masks: tuple = None, big: bool = False
-) -> np.ndarray:
+def phase(im: np.ndarray, plot: bool = False, big: bool = False) -> np.ndarray:
     """Returns the phase from an interfogram
 
     Needs scikit-image (extra `contrast`).
@@ -509,8 +535,7 @@ def im_osc_fast(
 
 def default_band(image: tuple[int, int]) -> tuple[tuple[int, int], int]:
     """im_osc_fast_t's default carrier (row, column) in rfft2 bins and default filter radius in bins."""
-    rows, cols = image[0], image[1] // 2 + 1
-    return (rows // 4, cols // 2), min(rows, cols) // 2
+    return (image[0] // 4, (image[1] // 2 + 1) // 2), min(image) // 4
 
 
 def _decimated_band(image: tuple, radius: int, center: tuple | None) -> kernels.Band:
@@ -541,7 +566,7 @@ def im_osc_fast_t(
     Args:
         im (Any): Interferogram, shape (..., Ny, Nx), numpy, cupy or MLX.
         radius (int, optional): Radius of the Fourier filter in px.
-            0 selects min(Ny, Nx // 2 + 1) // 2. Defaults to 0.
+            0 selects min(Ny, Nx) // 4. Defaults to 0.
         center (tuple, optional): (row, column) of the fringe peak in the
             rfft2 spectrum. Defaults to (Ny // 4, (Nx // 2 + 1) // 2).
         cont (bool, optional): Also returns the continuous part of the

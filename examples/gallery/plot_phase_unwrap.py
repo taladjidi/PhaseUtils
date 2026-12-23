@@ -30,8 +30,7 @@ CARRIER = (SHAPE[0] // 4, SHAPE[1] // 4)
 BEAM_CENTRE = (130.0, 120.0)
 BEAM_WAIST = 50.0
 # The beam's peak amplitude, the reference's and the uniform probe's,
-# arbitrary units. A beam weaker than the reference makes im_osc pick the wrong
-# spectral peak, so the beam is as bright as the reference.
+# arbitrary units.
 PROBE = 1.0
 REFERENCE = 1.0
 FLAT_PROBE = 0.5

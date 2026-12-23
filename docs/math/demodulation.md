@@ -65,7 +65,7 @@ $$
   $e^{2\pi i u j / (N/2)} = e^{2\pi i u (2 j) / N}$: $f(\mathbf j)$ is the same
   low-passed $E_\mathrm{ref}^*E$ at the even pixel $2\mathbf j$, at a quarter
   of the cost. Default carrier $(N_y/4, (N_x/2+1)/2)$, the centre of the
-  `rfft2` half plane's quadrant, and $R = \min(N_y, N_x/2 + 1)/2$
+  `rfft2` half plane's quadrant, and $R = \min(N_y, N_x)/4$
   ({src}`contrast.py L510-L517 <PhaseUtils/contrast.py#L510-L517>`).
 
 The field is exact where the spectrum of $E_\mathrm{ref}^*E$ lies inside the

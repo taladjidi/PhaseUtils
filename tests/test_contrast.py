@@ -64,8 +64,34 @@ TOL_RIGID_BINS = 1e-5
 # a camera pixel pitch (m), so that k is in rad/m
 PITCH = 3.45e-6
 # im_osc detects the fringe peak from the spectrum gradient; on this noise-free
-# signal it needs 512 px (at 256 px no spot passes the Otsu threshold)
-SHAPES_IM_OSC = [(512, 512), (512, 768)]
+# signal it needs 512 px (at 256 px no spot passes the Otsu threshold); widths
+# of 2 mod 4 and an odd height pin the recentring of the fringe peak
+SHAPES_IM_OSC = [(512, 512), (512, 768), (512, 514), (513, 512)]
+# noisy Gaussian signal for im_osc: image (Ny, Nx), camera counts at the
+# interferogram's peak, and (1/e amplitude radius = Ny / divisor, least overlap
+# with the planted field)
+NOISY_SHAPE = (512, 512)
+NOISY_COUNTS = 10000.0
+NOISY_WAISTS = [(16, 0.98), (32, 0.94)]
+# a wide frame, and a carrier (row, column bins) outside the disk of Ny // 4 bins
+# but at 0.19 cycles/px (measured overlap of the first Gaussian above: 0.988)
+WIDE_SHAPE = (512, 1024)
+LOW_CARRIER = (12, 192)
+# speckles on wide frames: image (Ny, Nx), cutoff (cycles/px), reference over the
+# speckle's rms amplitude, carrier (row, column bins). The fringe is at 0.35, 0.20
+# and 0.19 cycles/px; outside the disk of Ny // 4 bins, the spectrum of |E|^2
+# outshines the first and the last. Measured overlaps 0.99968, 0.99999, 0.99983.
+SPECKLE_CASES = [
+    ((512, 1024), 0.1, 0.3, (128, 256)),
+    ((512, 1024), 0.04, 1.0, (51, 174)),
+    ((512, 2048), 0.05, 0.2, (51, 327)),
+]
+SPECKLE_OVERLAP = 0.999
+# a stray fringe in the camera's gain, brighter than the shot noise and far from the
+# carrier: column bin, depth, cutoff of the speckle under it (measured 0.99999)
+STRAY_COLUMN = 254
+STRAY_DEPTH = 0.1
+STRAY_CUTOFF = 0.04
 # Gaussian beam I = exp(-2 ((x - X0)^2 + (y - Y0)^2) / W0^2) (px)
 GAUSS_SHAPE = (256, 256)
 X0 = 120.3
@@ -73,17 +99,24 @@ Y0 = 130.7
 W0 = 40.0
 # centre and waist fit error (px): measured max 3e-3
 TOL_FIT = 1e-2
+# a beam far off the centre of a non-square image: (Ny, Nx), centre (x, y), px,
+# and the fit error on it (px)
+OFF_SHAPE = (256, 320)
+OFF_CENTRE = (40.0, 200.0)
+TOL_OFF_FIT = 1e-3
+# two-tone frame of the band edges: size and band radius R (bins), and the
+# continuum radius int((sqrt(2) - 1) R) = 13
+TONE_SIZE = 256
+TONE_RADIUS = 32
+TONE_CONT = 13
 # Scan 08301817 (Superfluidity): fluid_dn.npy, fluid_dn_ref.npy and their
 # fields field_fluid.npy, field_fluid_ref.npy (100 frames), the reference
 # arm's ref_arm_fluid.npy; read-only, memory-mapped.
+# The two directories come from PHASEUTILS_SCAN_08301817 and
+# PHASEUTILS_REF_08301817.
 # field_fluid = 4 im_osc_fast_t(fluid_dn / A_ref, CARRIER, RADIUS). The
 # scan's kx_fluid.npy (Sep 2024) predates field_fluid_ref.npy (Nov 2024) and
 # is not the barycentre of it: the check recomputes the owner's barycentre.
-SCAN_08301817 = "/Users/tangui/Documents/LKB/Superfluidity/simus/08301817"
-REF_08301817 = (
-    "/Users/tangui/Library/CloudStorage/Nextcloud-aladjidi.xyz-tangui/Documents/"
-    "Data_superfluidity/Real/08301817"
-)
 CARRIER_08301817 = (1028, 616)
 RADIUS_08301817 = 514
 # camera pixel pitch (m): d_real of the owner's scan_k_tur_setup.py
@@ -392,10 +425,12 @@ def test_phase(backend, shape):
     assert _phase_error(phase, _centred_phase(phi)) < TOL_IM_OSC
 
 
-def _gaussian_beam() -> np.ndarray:
-    """Gaussian beam intensity of waist W0 centred on (X0, Y0)."""
-    y, x = np.mgrid[: GAUSS_SHAPE[0], : GAUSS_SHAPE[1]].astype(np.float64)
-    return np.exp(-2 * ((x - X0) ** 2 + (y - Y0) ** 2) / W0**2)
+def _gaussian_beam(
+    shape: tuple[int, int] = GAUSS_SHAPE, centre: tuple[float, float] = (X0, Y0)
+) -> np.ndarray:
+    """Gaussian beam intensity of waist W0 centred on centre = (x, y)."""
+    y, x = np.mgrid[: shape[0], : shape[1]].astype(np.float64)
+    return np.exp(-2 * ((x - centre[0]) ** 2 + (y - centre[1]) ** 2) / W0**2)
 
 
 def test_centre_of_gaussian(backend):
@@ -411,6 +446,131 @@ def test_waist_of_gaussian(backend):
     assert abs(wy - W0) < TOL_FIT
 
 
+def test_centre_and_waist_off_centre(backend):
+    im = on_backend(backend, _gaussian_beam(OFF_SHAPE, OFF_CENTRE))
+    centre = contrast.centre(im, truncate=False)
+    np.testing.assert_allclose(centre, OFF_CENTRE, rtol=0, atol=TOL_OFF_FIT)
+    np.testing.assert_allclose(contrast.waist(im), W0, rtol=0, atol=TOL_OFF_FIT)
+
+
+def _gaussian_signal(shape: tuple[int, int], waist: float) -> np.ndarray:
+    """A flat-phase Gaussian signal A0 exp(-r^2 / waist^2) centred on the frame."""
+    ny, nx = shape
+    y, x = np.mgrid[:ny, :nx].astype(np.float64)
+    return A0 * np.exp(-((x - nx / 2) ** 2 + (y - ny / 2) ** 2) / waist**2)
+
+
+def _speckle(shape: tuple[int, int], cutoff: float) -> np.ndarray:
+    """A complex speckle of unit rms, white below cutoff cycles/px."""
+    rng = np.random.default_rng(SEED)
+    spectrum = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    frequency = np.hypot(np.fft.fftfreq(shape[0])[:, None], np.fft.fftfreq(shape[1]))
+    field = np.fft.ifft2(spectrum * (frequency < cutoff))
+    return field / np.sqrt(np.mean(np.abs(field) ** 2))
+
+
+def _noisy_interferogram(
+    field: np.ndarray,
+    reference: float,
+    carrier: tuple[int, int],
+    gain: np.ndarray | float = 1.0,
+) -> np.ndarray:
+    """|reference + E exp(i k_c.r)|^2 times the camera's gain, with shot noise,
+    peak NOISY_COUNTS; the carrier k_c in (row, column) bins."""
+    ny, nx = field.shape
+    y, x = np.mgrid[:ny, :nx].astype(np.float64)
+    tilt = 2 * np.pi * (carrier[1] * x / nx + carrier[0] * y / ny)
+    intensity = gain * np.abs(reference + field * np.exp(1j * tilt)) ** 2
+    mean = NOISY_COUNTS * intensity / intensity.max()
+    return np.random.default_rng(SEED).poisson(mean).astype(np.uint16)
+
+
+@pytest.mark.parametrize("divisor, least", NOISY_WAISTS)
+def test_im_osc_noisy_gaussian(divisor, least):
+    pytest.importorskip("skimage")
+    ny, nx = NOISY_SHAPE
+    planted = _gaussian_signal(NOISY_SHAPE, ny / divisor)
+    im = _noisy_interferogram(planted, 1.0, (ny // 4, nx // 4))
+    assert _overlap(contrast.im_osc(im), planted) >= least
+
+
+def test_im_osc_low_carrier_on_a_wide_frame():
+    pytest.importorskip("skimage")
+    divisor, least = NOISY_WAISTS[0]
+    planted = _gaussian_signal(WIDE_SHAPE, WIDE_SHAPE[0] / divisor)
+    im = _noisy_interferogram(planted, 1.0, LOW_CARRIER)
+    assert _overlap(contrast.im_osc(im), planted) >= least
+
+
+@pytest.mark.parametrize("shape, cutoff, reference, carrier", SPECKLE_CASES)
+def test_im_osc_speckle_on_a_wide_frame(shape, cutoff, reference, carrier):
+    pytest.importorskip("skimage")
+    planted = _speckle(shape, cutoff)
+    im = _noisy_interferogram(planted, reference, carrier)
+    assert _overlap(contrast.im_osc(im), planted) >= SPECKLE_OVERLAP
+
+
+def test_im_osc_ignores_a_stray_fringe():
+    pytest.importorskip("skimage")
+    ny, nx = NOISY_SHAPE
+    planted = _speckle(NOISY_SHAPE, STRAY_CUTOFF)
+    gain = 1 + STRAY_DEPTH * np.cos(2 * np.pi * STRAY_COLUMN * np.arange(nx) / nx)
+    im = _noisy_interferogram(planted, 1.0, (ny // 4, nx // 4), gain)
+    assert _overlap(contrast.im_osc(im), planted) >= SPECKLE_OVERLAP
+
+
+def test_im_osc_no_fringe():
+    pytest.importorskip("skimage")
+    with pytest.raises(ValueError, match="no fringe spot"):
+        contrast.im_osc(np.ones(NOISY_SHAPE, dtype=np.float32))
+
+
+@pytest.mark.parametrize("shape", SHAPES_IM_OSC)
+def test_im_osc_big(shape):
+    pytest.importorskip("skimage")
+    amplitude, phi = _signal(*shape)
+    field = contrast.im_osc(_interferogram(*shape), big=True)
+    assert _phase_error(np.angle(field), _centred_phase(phi)) < TOL_IM_OSC
+    np.testing.assert_allclose(np.abs(field), amplitude, atol=TOL_IM_OSC)
+
+
+def test_default_band():
+    # (1080 // 4, (1920 // 2 + 1) // 2), min(1080, 1920) // 4
+    assert contrast.default_band((1080, 1920)) == ((270, 480), 270)
+
+
+def _tone(row: int, col: int) -> np.ndarray:
+    """exp(2 pi i (row y + col x) / TONE_SIZE) on a square TONE_SIZE image."""
+    y, x = np.mgrid[:TONE_SIZE, :TONE_SIZE]
+    return np.exp(2j * np.pi * (row * y + col * x) / TONE_SIZE)
+
+
+@pytest.mark.parametrize(
+    "recover, step", [(contrast.im_osc_fast, 1), (contrast.im_osc_fast_t, 2)]
+)
+def test_band_edges(backend, recover, step):
+    # continuum tones at and just past the continuum radius; band tones one
+    # bin inside the band's radius and at it (outside the open disk)
+    c = TONE_SIZE // 4
+    kept = _tone(0, TONE_CONT).real
+    inside = TONE_RADIUS - 1
+    im = 4 + kept + _tone(0, TONE_CONT + 1).real
+    im += _tone(c, c + inside).real + _tone(c, c + TONE_RADIUS).real
+    im_cont, field = map(
+        host,
+        recover(
+            on_backend(backend, im.astype(np.float32)),
+            radius=TONE_RADIUS,
+            center=(c, c),
+            cont=True,
+        ),
+    )
+    np.testing.assert_allclose(im_cont, 4 + kept[::step, ::step], atol=TOL_FAST)
+    # half of the cosine, its phase zero at the centre x = TONE_SIZE / 2
+    expected = 0.5 * _tone(0, inside)[::step, ::step] * (-1) ** inside
+    np.testing.assert_allclose(field, expected, atol=TOL_FAST)
+
+
 def _overlap(a: np.ndarray, b: np.ndarray) -> float:
     """|<a, b>| / (|a| |b|): 1 when a and b agree up to a global complex factor."""
     a = a.astype(np.complex128).ravel()
@@ -420,8 +580,10 @@ def _overlap(a: np.ndarray, b: np.ndarray) -> float:
 
 def _scan_08301817() -> tuple[pathlib.Path, pathlib.Path]:
     """The scan's directory and its reference arm's; skips where absent."""
-    scan = pathlib.Path(os.environ.get("PHASEUTILS_SCAN_08301817", SCAN_08301817))
-    reference = pathlib.Path(os.environ.get("PHASEUTILS_REF_08301817", REF_08301817))
+    names = ("PHASEUTILS_SCAN_08301817", "PHASEUTILS_REF_08301817")
+    if not all(os.environ.get(name) for name in names):
+        pytest.skip(f"{' and '.join(names)} not set")
+    scan, reference = (pathlib.Path(os.environ[name]) for name in names)
     if (
         not (scan / "fluid_dn.npy").exists()
         or not (reference / "ref_arm_fluid.npy").exists()
