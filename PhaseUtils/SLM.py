@@ -795,7 +795,7 @@ def jrs(
         y0 (float): i position of center
         x0 (float): j position of center
         Mach (float): velocity of the jrs over the speed of sound, with
-          sqrt(5 / 8) <= |Mach| <= 1: the squared amplitude at the centre,
+          sqrt(5 / 8) <= ``|Mach|`` <= 1: the squared amplitude at the centre,
           1 - 8 (1 - Mach**2) / 3, is negative below
         xi (float): healing length in px
         backend (Backend, optional): Array library of the result. Defaults
@@ -805,7 +805,7 @@ def jrs(
         tuple: The amplitude and the phase mask to display on the SLM
 
     Raises:
-        ValueError: If |Mach| is outside [sqrt(5 / 8), 1].
+        ValueError: If ``|Mach|`` is outside [sqrt(5 / 8), 1].
     """
     if not JRS_MIN_MACH <= abs(Mach) <= 1:
         raise ValueError(f"jrs needs sqrt(5/8) <= |Mach| <= 1, got {Mach}")

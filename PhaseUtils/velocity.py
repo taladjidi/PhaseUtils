@@ -291,7 +291,7 @@ def energy_spectrum(ucomp, uinc) -> tuple:
 
     Returns:
         (Ucc, Uii): The compressible / incompressible energies as a function
-        of the wavevector k: ring n holds the modes whose |k| rounds to
+        of the wavevector k: ring n holds the modes whose ``|k|`` rounds to
         n * 2 pi / (min(ny, nx) * spacing).
     """
     return _radial_power(ucomp), _radial_power(uinc)
