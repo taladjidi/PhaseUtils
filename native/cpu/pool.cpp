@@ -1,5 +1,6 @@
 // NLSE 2c34fb64 native/cpu/pool.cpp, its namespace renamed: the pool the
 // kernels of libphaseutils_cpu run on.
+#include "phaseutils_cpu.h"
 #include "pool.h"
 
 #include <pthread.h>
@@ -288,15 +289,15 @@ int set_threads(int count) {
 int parallel_for(std::size_t count, Task task, void *context) {
     if (inside_task || count <= 1) {
         run_serially(count, task, context);
-        return 0;
+        return PHASEUTILS_CPU_OK;
     } else {
         State &shared = state();
         std::unique_lock<std::mutex> lock(shared.call, std::defer_lock);
         if (start(shared, lock) != 0) {
-            return -1;
+            return PHASEUTILS_CPU_NO_THREADS;
         } else if (shared.workers.empty()) {
             run_serially(count, task, context);
-            return 0;
+            return PHASEUTILS_CPU_OK;
         } else {
             Job &job = shared.job;
             job.task = task;
@@ -316,7 +317,7 @@ int parallel_for(std::size_t count, Task task, void *context) {
             while (left != 0) {
                 left = wait_change(shared.active, left);
             }
-            return 0;
+            return PHASEUTILS_CPU_OK;
         }
     }
 }

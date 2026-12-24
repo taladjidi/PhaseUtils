@@ -201,21 +201,14 @@ int error_diffusion(const T *image, std::size_t rows, std::size_t cols,
             std::vector<Progress> progress(rows);
             Dither<T> d{image, out, error.data(), ring - 1, rows, cols, terms, lead,
                         progress.data()};
-            int status = phaseutils::pool::parallel_for(rows, dither_row<T>, &d);
-            return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
+            return phaseutils::pool::parallel_for(rows, dither_row<T>, &d);
         }
     } catch (const std::bad_alloc &) {
         return PHASEUTILS_CPU_NO_MEMORY;
     }
 }
 
-std::size_t blocks(std::size_t count, std::size_t per_block) {
-    return count / per_block + (count % per_block != 0);
-}
-
-int pool_status(int status) {
-    return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
-}
+using phaseutils::pool::blocks;
 
 // a mod b with the sign of b, as np.mod.
 double floored_mod(double a, double b) {
@@ -331,8 +324,8 @@ int phaseutils_cpu_inv_sinc(const double *y, size_t count, const double *table,
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
         InvSinc s{y, count, table, nodes, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(count, ELEMENTS_PER_TASK), inv_sinc_task, &s));
+        return phaseutils::pool::parallel_for(
+            blocks(count, ELEMENTS_PER_TASK), inv_sinc_task, &s);
     }
 }
 
@@ -344,8 +337,8 @@ int phaseutils_cpu_phase_amplitude(const double *amp, const double *phase, const
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
         PhaseAmplitude p{amp, phase, grat, count, table, nodes, peak, cal, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(count, ELEMENTS_PER_TASK), phase_amplitude_task, &p));
+        return phaseutils::pool::parallel_for(
+            blocks(count, ELEMENTS_PER_TASK), phase_amplitude_task, &p);
     }
 }
 
@@ -355,8 +348,8 @@ int phaseutils_cpu_phase_only(const double *phase, const float *grat, size_t cou
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
         PhaseOnly p{phase, grat, count, cal, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(count, ELEMENTS_PER_TASK), phase_only_task, &p));
+        return phaseutils::pool::parallel_for(
+            blocks(count, ELEMENTS_PER_TASK), phase_only_task, &p);
     }
 }
 
@@ -366,8 +359,8 @@ int phaseutils_cpu_grating(size_t rows, size_t cols, double theta, double pitch,
     } else {
         double angle = PI / DEGREES_PER_HALF_TURN * theta;
         Grating g{rows, cols, std::cos(angle), std::sin(angle), pitch, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(rows, ROWS_PER_TASK), grating_task, &g));
+        return phaseutils::pool::parallel_for(
+            blocks(rows, ROWS_PER_TASK), grating_task, &g);
     }
 }
 

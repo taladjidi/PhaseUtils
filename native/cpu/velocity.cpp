@@ -95,9 +95,7 @@ void angle_rows(void *context, std::size_t task) {
     }
 }
 
-std::size_t tasks(std::size_t rows, std::size_t per_task) {
-    return (rows + per_task - 1) / per_task;
-}
+using phaseutils::pool::blocks;
 
 bool bad_plane(const void *in, const void *out, std::size_t rows, std::size_t cols) {
     return in == nullptr || out == nullptr || rows < 2 || cols < 2 ||
@@ -193,7 +191,7 @@ int radial_sum(const T *image, std::size_t rows, std::size_t cols, double cx, do
             }
         }
     }
-    const std::size_t count = tasks(rows, ROWS_PER_TASK);
+    const std::size_t count = blocks(rows, ROWS_PER_TASK);
     std::vector<double> partial;
     std::vector<int64_t> partial_counts;
     try {
@@ -284,7 +282,7 @@ int phaseutils_cpu_phase_gradient_f32(const float *phase, size_t rows, size_t co
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     }
     Gradient g{phase, nullptr, rows, cols, float(1.0 / dx), out};
-    return phaseutils::pool::parallel_for(tasks(rows, ROWS_PER_TASK), gradient_rows, &g);
+    return phaseutils::pool::parallel_for(blocks(rows, ROWS_PER_TASK), gradient_rows, &g);
 }
 
 int phaseutils_cpu_field_gradient_c64(const float *field, size_t rows, size_t cols,
@@ -299,11 +297,11 @@ int phaseutils_cpu_field_gradient_c64(const float *field, size_t rows, size_t co
         return PHASEUTILS_CPU_NO_MEMORY;
     }
     Angle a{field, rows, cols, phase.data()};
-    if (phaseutils::pool::parallel_for(tasks(rows, ROWS_PER_TASK), angle_rows, &a) != 0) {
+    if (phaseutils::pool::parallel_for(blocks(rows, ROWS_PER_TASK), angle_rows, &a) != 0) {
         return PHASEUTILS_CPU_NO_THREADS;
     }
     Gradient g{phase.data(), weighted ? field : nullptr, rows, cols, float(1.0 / dx), out};
-    return phaseutils::pool::parallel_for(tasks(rows, ROWS_PER_TASK), gradient_rows, &g);
+    return phaseutils::pool::parallel_for(blocks(rows, ROWS_PER_TASK), gradient_rows, &g);
 }
 
 int phaseutils_cpu_longitudinal_c64(float *spectrum, size_t rows, size_t cols) {
@@ -311,7 +309,7 @@ int phaseutils_cpu_longitudinal_c64(float *spectrum, size_t rows, size_t cols) {
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     }
     Longitudinal l{spectrum, rows, cols, cols / 2 + 1};
-    return phaseutils::pool::parallel_for(tasks(rows, ROWS_PER_TASK), longitudinal_rows,
+    return phaseutils::pool::parallel_for(blocks(rows, ROWS_PER_TASK), longitudinal_rows,
                                           &l);
 }
 
@@ -338,7 +336,7 @@ int phaseutils_cpu_bessel_sum(const double *corr, size_t rows, size_t cols, doub
     const std::size_t cy = rows / 2, cx = cols / 2;
     const std::size_t folded_rows = std::max(cy + 1, rows - cy);
     const std::size_t folded_cols = std::max(cx + 1, cols - cx);
-    const std::size_t row_tasks = tasks(folded_rows, BESSEL_ROWS_PER_TASK);
+    const std::size_t row_tasks = blocks(folded_rows, BESSEL_ROWS_PER_TASK);
     std::vector<double> folded, partial;
     try {
         folded.resize(folded_rows * folded_cols);

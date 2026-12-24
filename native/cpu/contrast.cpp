@@ -23,13 +23,7 @@ constexpr std::size_t ELEMENTS_PER_TASK = 65536;
 // The moments of a band, PHASEUTILS_CPU_MOMENTS: sum |S|, sum |S| du, sum |S| dv.
 constexpr std::size_t MOMENTS = 3;
 
-std::size_t blocks(std::size_t count, std::size_t per_block) {
-    return count / per_block + (count % per_block != 0);
-}
-
-int pool_status(int status) {
-    return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
-}
+using phaseutils::pool::blocks;
 
 // The signed frequency of index k of an n-point DFT, numpy's fftfreq times n.
 std::int64_t frequency(std::size_t k, std::size_t n) {
@@ -174,8 +168,8 @@ int phaseutils_cpu_real_frame_u16(const uint16_t *frame, size_t planes, size_t r
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
         RealFrame f{frame, planes, rows, cols, plane_stride, row_stride, inverse, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(planes * rows, ROWS_PER_TASK), real_frame_task, &f));
+        return phaseutils::pool::parallel_for(
+            blocks(planes * rows, ROWS_PER_TASK), real_frame_task, &f);
     }
 }
 
@@ -191,8 +185,8 @@ int phaseutils_cpu_demodulate_c64(const float *spectrum, size_t planes, size_t r
                                          static_cast<double>(rows * image_cols));
         Demodulation d{spectrum,    planes,      rows,  cols,  out_rows, out_cols,
                        carrier_row, carrier_col, limit, scale, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(planes * out_rows, ROWS_PER_TASK), demodulate_task, &d));
+        return phaseutils::pool::parallel_for(
+            blocks(planes * out_rows, ROWS_PER_TASK), demodulate_task, &d);
     }
 }
 
@@ -215,7 +209,7 @@ int phaseutils_cpu_band_moments_c64(const float *spectrum, size_t planes, size_t
                     moments[MOMENTS * p + k] = sum;
                 }
             }
-            return pool_status(status);
+            return status;
         } catch (const std::bad_alloc &) {
             return PHASEUTILS_CPU_NO_MEMORY;
         }
@@ -228,8 +222,8 @@ int phaseutils_cpu_rotate_c64(float *field, size_t planes, size_t count,
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
         Rotation r{field, planes, count, rotation};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(planes * count, ELEMENTS_PER_TASK), rotate_task, &r));
+        return phaseutils::pool::parallel_for(
+            blocks(planes * count, ELEMENTS_PER_TASK), rotate_task, &r);
     }
 }
 
@@ -238,8 +232,8 @@ int phaseutils_cpu_angle_c64(const float *field, size_t count, float *out) {
         return PHASEUTILS_CPU_BAD_ARGUMENT;
     } else {
         Angle a{field, count, out};
-        return pool_status(phaseutils::pool::parallel_for(
-            blocks(count, ELEMENTS_PER_TASK), angle_task, &a));
+        return phaseutils::pool::parallel_for(
+            blocks(count, ELEMENTS_PER_TASK), angle_task, &a);
     }
 }
 

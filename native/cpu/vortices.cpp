@@ -173,7 +173,7 @@ int plaquette_vortices(const R *field, const double *least, std::size_t planes,
         std::size_t tasks = plaquettes / SPAN + (plaquettes % SPAN != 0);
         int status = phaseutils::pool::parallel_for(tasks, vortices_task<R>, &v);
         *count = v.count.load();
-        return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
+        return status;
     }
 }
 
@@ -274,8 +274,7 @@ int vortex_place(const std::int32_t *order, const std::int32_t *found, const R *
         Placement<R> p{order, found, corners, n,       rows,
                        cols,  grid,  positions, charges, planes};
         std::size_t tasks = n / PLACE_SPAN + (n % PLACE_SPAN != 0);
-        int status = phaseutils::pool::parallel_for(tasks, place_task<R>, &p);
-        return status == 0 ? PHASEUTILS_CPU_OK : PHASEUTILS_CPU_NO_THREADS;
+        return phaseutils::pool::parallel_for(tasks, place_task<R>, &p);
     }
 }
 
