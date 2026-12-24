@@ -83,7 +83,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "native/**/*" }]
 
 # optional: a device backend's package or the slm extra may not be installed
 [tool.ty.analysis]
-replace-imports-with-any = ["cv2", "screeninfo", "cupy", "cupyx", "cupyx.**", "mlx.**"]
+replace-imports-with-any = ["cv2", "screeninfo", "cupy.**", "cupyx.**", "mlx.**"]
 
 [tool.ruff]
 line-length = 88
