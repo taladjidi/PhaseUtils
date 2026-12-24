@@ -274,12 +274,13 @@ def test_phase_amplitude_rejects_bad_input(amp_phase):
         phase_amplitude(amp, phase, cal_value=UINT8_MAX + 1)
 
 
-@pytest.mark.parametrize("theta", [45, 0])
+@pytest.mark.parametrize("theta", [45, 0, 45.0])
+@pytest.mark.parametrize("shape", [(), (M,), (2, M, N)])
 @pytest.mark.parametrize("pattern", [phase_amplitude, phase_only])
-def test_patterns_reject_1d_input(pattern, theta):
-    line = np.zeros(M)
-    with pytest.raises(ValueError):
-        pattern(line, line, theta=theta)
+def test_patterns_reject_input_not_2d(pattern, shape, theta):
+    zeros = np.zeros(shape)
+    with pytest.raises(ValueError, match="must be 2-D"):
+        pattern(zeros, zeros, theta=theta)
 
 
 def patterns(amp, phase) -> list:

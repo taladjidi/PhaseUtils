@@ -324,8 +324,8 @@ def phase_amplitude(
         Any: The uint8 phase mask to display on the SLM, of amp's library.
 
     Raises:
-        ValueError: If the shapes of amp, phase and grat differ (the default
-          grating is 2-D), or cal_value is outside (0, 255].
+        ValueError: If the shapes of amp, phase and grat differ, amp is not
+          2-D and grat is None, or cal_value is outside (0, 255].
         TypeError: If the arrays come from different array libraries.
     """
     if amp.shape != phase.shape:
@@ -335,6 +335,10 @@ def phase_amplitude(
     _check_cal_value(cal_value)
     backend = _common_backend(amp, phase)
     if grat is None:
+        if len(amp.shape) != 2:
+            raise ValueError(
+                f"amp must be 2-D for the default grating, not of shape {amp.shape}"
+            )
         grat = grating(*amp.shape, theta, pitch, backend=backend)
     else:
         _common_backend(amp, grat)
@@ -396,9 +400,9 @@ def phase_only(
         )
     _check_cal_value(cal_value)
     backend = kernels.backend_of(phase)
-    grat = grating(*phase.shape, theta, pitch, backend=backend)
-    if grat.shape != phase.shape:
+    if len(phase.shape) != 2:
         raise ValueError(f"phase must be 2-D, not of shape {phase.shape}")
+    grat = grating(*phase.shape, theta, pitch, backend=backend)
     match backend:
         case Backend.CPU:
             return _slm_kernels().host_phase_only(phase, grat, cal_value)
