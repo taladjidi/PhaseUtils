@@ -274,16 +274,10 @@ def _check_cal_value(cal_value: float) -> None:
         )
 
 
-def _device_nanmax(backend: Backend, A: Any) -> Any:
-    """Return the largest value of a device array, NaN ignored, on the device."""
+def _device_peak(backend: Backend, A: Any) -> Any:
+    """Return a device array's largest value, at least 0, NaN ignored, on the device."""
     xp = kernels.kernels_of(backend).xp
-    match backend:
-        case Backend.CUDA:
-            return xp.nanmax(A)
-        case Backend.METAL:
-            return xp.max(xp.where(xp.isnan(A), -math.inf, A))
-        case _:
-            raise AssertionError(f"{backend} is not a device backend")
+    return xp.max(xp.where(A > 0, A, 0))
 
 
 def phase_amplitude(
@@ -358,7 +352,7 @@ def phase_amplitude(
                 phase,
                 grat,
                 _inv_sinc_table(backend),
-                _device_nanmax(backend, amp),
+                _device_peak(backend, amp),
                 AMP_NORM_EPS,
                 cal_value,
             )

@@ -164,12 +164,13 @@ def host_phase_amplitude(
         phase (np.ndarray): Target phase in rad.
         grat (np.ndarray): Grating in units of its period.
         table (np.ndarray): SLM.INV_SINC_X, float64.
-        eps (float): Added to amp's largest value, NaN ignored
-            (SLM.AMP_NORM_EPS).
+        eps (float): Added to amp's largest value (at least 0, NaN
+            ignored) (SLM.AMP_NORM_EPS).
         cal (float): Pixel value of 2 pi.
     """
     amp = np.ascontiguousarray(amp, dtype=np.float64)
-    out = np.empty(amp.shape, dtype=np.uint8)
+    # phase's shape: ascontiguousarray makes a 0-D amp 1-D
+    out = np.empty(phase.shape, dtype=np.uint8)
     run_pattern(
         "phaseutils_cpu_phase_amplitude",
         amp,
@@ -178,7 +179,7 @@ def host_phase_amplitude(
         amp.size,
         table,
         table.size,
-        np.nanmax(amp) + eps,
+        max(np.nanmax(amp), 0.0) + eps,
         cal,
         out,
     )
@@ -238,7 +239,7 @@ def phase_amplitude(
         dev (ModuleType): The device backend's kernels module.
         amp, phase, grat: Arrays of one shape (grat in units of its period).
         table: INV_SINC_X as a float32 device array.
-        peak: amp's largest value (NaN ignored), a device scalar.
+        peak: amp's largest value (at least 0, NaN ignored), a device scalar.
         eps (float): Added to peak (SLM.AMP_NORM_EPS).
         cal (float): Pixel value of 2 pi.
     """

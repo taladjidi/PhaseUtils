@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `SLM.phase_amplitude` gives 0 for an amplitude that is negative everywhere, as documented; it gave a full-strength pattern.
+- `SLM.phase_amplitude` keeps the shape () of a 0-D NumPy input with a user grating; it returned (1,).
+
 ## 2.0.0
 
 Installing from source now needs a C++20 compiler and CMake.

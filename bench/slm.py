@@ -58,7 +58,7 @@ def median_ms(backend: Backend, run, *args) -> float:
 def phase_amplitude_xp(dev, amp, phase, grat, table, cal):
     """SLM.phase_amplitude's arithmetic in the backend's xp, op by op."""
     xp = dev.xp
-    peak = xp.max(xp.where(xp.isnan(amp), -math.inf, amp))
+    peak = xp.max(xp.where(amp > 0, amp, 0))
     last = table.size - 1
     pos = xp.sqrt(1 - xp.clip(amp / (peak + SLM.AMP_NORM_EPS), 0, 1)) * last
     node = xp.minimum(dev.cast(pos, np.int32), last - 1)

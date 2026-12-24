@@ -63,6 +63,8 @@ DITHER_ROWS, DITHER_COLS = 300, 500
 # Calls each of two Python threads makes in the concurrency test, enough for
 # them to overlap
 THREAD_CALLS = 20
+# phase_amplitude's and phase_only's default grating: angle in degrees, period in px
+THETA, PITCH = 45, 8
 
 
 def library(backend: str) -> Backend:
@@ -274,6 +276,19 @@ def test_phase_amplitude_rejects_bad_input(amp_phase):
         phase_amplitude(amp, phase, cal_value=UINT8_MAX + 1)
 
 
+def test_phase_amplitude_of_negative_amplitudes_is_zero(backend):
+    amp, phase = -np.ones((M, N)), np.ones((M, N))
+    found = phase_amplitude(
+        on(backend, amp, np.float32), on(backend, phase, np.float32)
+    )
+    np.testing.assert_array_equal(host(found), 0)
+
+
+def test_phase_amplitude_keeps_a_0d_shape(backend):
+    half = on(backend, 0.5, np.float32)
+    assert phase_amplitude(half, half, half).shape == ()
+
+
 @pytest.mark.parametrize("theta", [45, 0, 45.0])
 @pytest.mark.parametrize("shape", [(), (M,), (2, M, N)])
 @pytest.mark.parametrize("pattern", [phase_amplitude, phase_only])
@@ -292,7 +307,7 @@ def patterns(amp, phase) -> list:
             (
                 phase_amplitude(amp, phase),
                 phase_only(amp, phase),
-                grating(*amp.shape, 45, 8),
+                grating(*amp.shape, THETA, PITCH),
             )
         )
     return found
@@ -322,7 +337,7 @@ def test_patterns_nan_pixels_are_zero(amp_phase):
 
 def test_patterns_take_non_contiguous_arrays(amp_phase):
     amp, phase = (a[:, ::2] for a in amp_phase)
-    grat = np.asfortranarray(grating(*amp.shape, 45, 8), dtype=np.float64)
+    grat = np.asfortranarray(grating(*amp.shape, THETA, PITCH), dtype=np.float64)
     tight = np.ascontiguousarray(amp), np.ascontiguousarray(phase)
     np.testing.assert_array_equal(
         phase_amplitude(amp, phase, grat), phase_amplitude(*tight)
