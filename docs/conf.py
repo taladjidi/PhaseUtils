@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The commit the maths pages' code links point to: a line number only means
 # something at one commit. Move it when the code they cite changes.
-PINNED_COMMIT = "7a9f277694007369bfe62dd7b16b1833d3be5775"
+PINNED_COMMIT = "e7ae717cb5b80737569a26389e062545f1fc70cc"
 REPOSITORY = "https://github.com/taladjidi/PhaseUtils"
 
 project = "PhaseUtils"

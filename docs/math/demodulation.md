@@ -13,7 +13,7 @@ Gallery: {doc}`/auto_examples/plot_demodulation`,
 
 A probe $E$ interferes with a reference $E_\mathrm{ref}$ tilted by the carrier
 $\mathbf k_c$
-({src}`contrast.py L502-L506 <PhaseUtils/contrast.py#L502-L506>`):
+({src}`contrast.py L266-L270 <PhaseUtils/contrast.py#L266-L270>`):
 
 $$
 I(\mathbf r) = \left|E_\mathrm{ref}(\mathbf r)\,e^{-i\mathbf k_c\cdot\mathbf r}
@@ -59,14 +59,14 @@ $$
 - {func}`~PhaseUtils.contrast.im_osc_fast`: $M = N$, so $f(\mathbf j)$ is
   $E_\mathrm{ref}^*E$ at pixel $\mathbf j$, low-passed by the band. Default
   carrier $(N_y/4, N_x/4)$, $R = \min(N_y, N_x)/4$ (integer division;
-  {src}`contrast.py L523-L526 <PhaseUtils/contrast.py#L523-L526>`).
+  {src}`contrast.py L287-L290 <PhaseUtils/contrast.py#L287-L290>`).
 - {func}`~PhaseUtils.contrast.im_osc_fast_t`: $M = N/2$
   ({src}`kernels/contrast.py L100 <PhaseUtils/kernels/contrast.py#L100>`), and
   $e^{2\pi i u j / (N/2)} = e^{2\pi i u (2 j) / N}$: $f(\mathbf j)$ is the same
   low-passed $E_\mathrm{ref}^*E$ at the even pixel $2\mathbf j$, at a quarter
   of the cost. Default carrier $(N_y/4, (N_x/2+1)/2)$, the centre of the
   `rfft2` half plane's quadrant, and $R = \min(N_y, N_x)/4$
-  ({src}`contrast.py L536-L538 <PhaseUtils/contrast.py#L536-L538>`).
+  ({src}`contrast.py L300-L302 <PhaseUtils/contrast.py#L300-L302>`).
 
 The field is exact where the spectrum of $E_\mathrm{ref}^*E$ lies inside the
 band and the other terms outside it; the gallery's tilted, curved beam comes
@@ -79,7 +79,7 @@ centre value $f(M_y/2, M_x/2)$ is real and $\ge 0$
 {func}`~PhaseUtils.contrast.carrier_offset` returns the centroid of $|D|$
 about the carrier, in rad per unit of the pixel pitch $p$
 ({src}`contrast.cpp L113-L133 <native/cpu/contrast.cpp#L113-L133>`,
-{src}`kernels/contrast.py L619-L637 <PhaseUtils/kernels/contrast.py#L619-L637>`):
+{src}`kernels/contrast.py L619-L635 <PhaseUtils/kernels/contrast.py#L619-L635>`):
 
 $$
 k_x = \frac{2\pi}{N_x p}\,\frac{\sum |D(u,v)|\,v}{\sum |D(u,v)|},\qquad
@@ -120,9 +120,9 @@ only as far as the floor is small against the disc.
 
 The low-pass part $|E_\mathrm{ref}|^2 + |E|^2$ is the disk of radius
 $\lfloor(\sqrt 2 - 1) R\rfloor$ bins about bin 0
-({src}`contrast.py L530-L532 <PhaseUtils/contrast.py#L530-L532>`).
+({src}`contrast.py L294-L296 <PhaseUtils/contrast.py#L294-L296>`).
 {func}`~PhaseUtils.contrast.contr_fast` divides
-({src}`contrast.py L723 <PhaseUtils/contrast.py#L723>`):
+({src}`contrast.py L487 <PhaseUtils/contrast.py#L487>`):
 
 $$
 C = \frac{2|f|}{|E_\mathrm{ref}|^2 + |E|^2}
