@@ -2,18 +2,17 @@
 Phase recovery from an interferogram
 ====================================
 
-:func:`PhaseUtils.contrast.phase` demodulates an interferogram on the host,
-finds the fringe peak by itself (:func:`PhaseUtils.contrast.im_osc`) and
-unwraps the phase; :func:`PhaseUtils.contrast.contr` gives the fringe
-visibility. A Gaussian beam with a quadratic phase checks the recovered phase,
-then :func:`PhaseUtils.contrast.centre` and :func:`PhaseUtils.contrast.waist`
-fit the beam, whose intensity is ``exp(-2 (x - mean)^2 / waist^2)``
-(:func:`PhaseUtils.contrast.gauss_fit`). The small helpers
-:func:`PhaseUtils.contrast.reference_amplitude`,
+:func:`PhaseUtils.contrast.phase_fast` demodulates an interferogram whose
+fringe peak sits at the default quarter frequency and returns the wrapped
+phase, which scikit-image unwraps; :func:`PhaseUtils.contrast.contr_fast` gives
+the fringe visibility. A Gaussian beam with a quadratic phase checks the
+recovered phase, then :func:`PhaseUtils.contrast.centre` and
+:func:`PhaseUtils.contrast.waist` fit the beam, whose intensity is
+``exp(-2 (x - mean)^2 / waist^2)`` (:func:`PhaseUtils.contrast.gauss_fit`). The
+small helpers :func:`PhaseUtils.contrast.reference_amplitude`,
 :func:`PhaseUtils.contrast.angle_fast` and
-:func:`PhaseUtils.contrast.exp_angle_fast_scalar` are checked against numpy,
-and :func:`PhaseUtils.contrast.phase_fast` is compared with ``phase``.
-``im_osc`` and ``phase`` need scikit-image. See :doc:`/math/demodulation`.
+:func:`PhaseUtils.contrast.exp_angle_fast_scalar` are checked against numpy.
+See :doc:`/math/demodulation`.
 """
 
 import matplotlib.pyplot as plt
@@ -24,8 +23,7 @@ from PhaseUtils import contrast
 
 # Interferogram size, px (rows, columns).
 SHAPE = (256, 256)
-# The carrier's bin (row, column) in the rfft2 spectrum, outside the disk of
-# radius Ny // 4 around DC that im_osc excludes.
+# The carrier's bin (row, column) in the rfft2 spectrum: im_osc_fast's default.
 CARRIER = (SHAPE[0] // 4, SHAPE[1] // 4)
 # The beam's centre (x, y) and 1/e^2 intensity radius, px.
 BEAM_CENTRE = (130.0, 120.0)
@@ -40,8 +38,8 @@ PHASE_AT_WAIST = 3.0
 # Where phases are compared: the beam's intensity over its peak.
 BRIGHT = 0.1
 # Tolerances; the value measured on the CPU backend is given with each.
-# Recovered phase minus the true one, rad: 5.6e-3.
-PHASE_TOLERANCE = 2e-2
+# Recovered phase minus the true one, rad: 4.1e-5.
+PHASE_TOLERANCE = 2e-4
 # Fitted centre, px: 4.3e-14 measured on the CPU (the fit is exact on a
 # noise-free Gaussian); the tolerance is 4 times that, rounded up.
 CENTRE_TOLERANCE = 2e-13
@@ -53,8 +51,6 @@ CONTRAST_TOLERANCE = 1e-6
 ANGLE_TOLERANCE = 1e-6
 # exp_angle_fast_scalar against the closed form: 3.6e-7 (float32 rounding).
 TURN_TOLERANCE = 2e-6
-# phase_fast against phase, rad, where bright: 5.6e-3.
-FAST_TOLERANCE = 2e-2
 # Reference intensity below and above the default floor times its maximum.
 DARK = 1e-4
 LIT = 4.0
@@ -92,15 +88,16 @@ def centred(phi: np.ndarray) -> np.ndarray:
 # %%
 # Phase of a Gaussian beam
 # ------------------------
-# The unwrapped phase equals ``3 (r / w)^2`` up to a constant, set to zero at
-# the image centre on both sides, where the beam is bright.
+# ``phase_fast`` returns the wrapped phase at full resolution. Unwrapped, it
+# equals ``3 (r / w)^2`` up to a constant, set to zero at the image centre on
+# both sides, where the beam is bright.
 x, y = grid(SHAPE)
 amplitude, truth = beam(x, y)
 im = interferogram(amplitude, truth, x, y)
-recovered = contrast.phase(im)
+recovered = unwrap_phase(contrast.phase_fast(im))
 bright = amplitude > np.sqrt(BRIGHT) * PROBE
 error = np.abs(centred(recovered) - centred(truth))[bright].max()
-print(f"phase: largest error where bright {error:.2e} rad")
+print(f"phase_fast: largest error where bright {error:.2e} rad")
 assert error < PHASE_TOLERANCE
 
 # %%
@@ -125,11 +122,11 @@ assert waist_error < WAIST_TOLERANCE
 # Two uniform beams of amplitudes a = 1 and b = 0.5 have the visibility
 # ``2 a b / (a^2 + b^2) = 0.8``, away from the borders.
 flat = interferogram(np.full(SHAPE, FLAT_PROBE), np.zeros(SHAPE), x, y)
-visibility = contrast.contr(flat)
+visibility = contrast.contr_fast(flat)
 core = (slice(SHAPE[0] // 4, 3 * SHAPE[0] // 4),) * 2
 expected = 2 * REFERENCE * FLAT_PROBE / (REFERENCE**2 + FLAT_PROBE**2)
 contrast_error = np.abs(visibility[core] - expected).max()
-print(f"contr: error {contrast_error:.2e} on {expected}")
+print(f"contr_fast: error {contrast_error:.2e} on {expected}")
 assert contrast_error < CONTRAST_TOLERANCE
 
 # %%
@@ -154,21 +151,13 @@ assert angle_error < ANGLE_TOLERANCE
 assert turn_error < TURN_TOLERANCE
 
 # %%
-# ``phase_fast`` returns the wrapped phase at full resolution; unwrapping it
-# agrees with ``phase`` where the beam is bright, up to a constant.
-fast = unwrap_phase(np.asarray(contrast.phase_fast(im)))
-fast_error = np.abs(centred(fast) - centred(recovered))[bright].max()
-print(f"phase_fast against phase: {fast_error:.2e} rad")
-assert fast_error < FAST_TOLERANCE
-
-# %%
 # The figure: the recovered phase and its profile through the beam's centre.
 row = int(BEAM_CENTRE[1])
 fig, ax = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
 shown = ax[0].imshow(centred(recovered), cmap="twilight_shifted")
 fig.colorbar(shown, ax=ax[0], label="phase (rad)")
-ax[0].set_title("contrast.phase")
-ax[1].plot(x[row], centred(recovered)[row], label="phase")
+ax[0].set_title("phase_fast, unwrapped")
+ax[1].plot(x[row], centred(recovered)[row], label="recovered")
 ax[1].plot(x[row], centred(truth)[row], "--", label=r"$3 (r/w)^2$")
 ax[1].set_xlabel("x (px)")
 ax[1].set_ylabel("phase (rad)")

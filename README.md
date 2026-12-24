@@ -11,17 +11,17 @@ With [uv](https://docs.astral.sh/uv/):
 uv add git+https://github.com/taladjidi/PhaseUtils@main
 ```
 
-Optional extras: `plot` (matplotlib), `contrast` (scikit-image) and `slm` (opencv-python, screeninfo). For example:
+Optional extras: `plot` (matplotlib) and `slm` (opencv-python, screeninfo). For example:
 
 ```bash
-uv add "PhaseUtils[plot,contrast,slm] @ git+https://github.com/taladjidi/PhaseUtils@main"
+uv add "PhaseUtils[plot,slm] @ git+https://github.com/taladjidi/PhaseUtils@main"
 ```
 
 ## Dependencies
 
 - `numpy`
 - `scipy`
-- optional: `matplotlib` (`plot`), `scikit-image` (`contrast`), `opencv-python` and `screeninfo` (`slm`)
+- optional: `matplotlib` (`plot`), `opencv-python` and `screeninfo` (`slm`)
 
 ### GPU computing
 
@@ -34,7 +34,7 @@ It is fast enough for phase recovery in real time.
 
 The detailed tutorial of the process is explained in the [`demo_contrast`](examples/demo_contrast.ipynb) Jupyter notebook.
 
-Every per-frame function (`im_osc_fast`, `im_osc_fast_t`, `phase_fast`, `contr_fast`, `angle_fast`, `carrier_offset`, ...) takes a numpy, cupy or MLX array and returns arrays of the same library (`carrier_offset` reads the tilt as the band's centroid or, given a frame at rest, as the rigid shift of the band's power from it), computed in float32 / complex64: on the CPU through `libphaseutils_cpu` and `scipy.fft`, on CUDA and Metal through the shared kernels of `PhaseUtils/kernels/shared_source/contrast.h` and the library's FFT. `im_osc`, `contr`, `phase`, `centre` and `waist` run on the host and give their arrays back on the input's backend.
+Every per-frame function (`im_osc_fast`, `im_osc_fast_t`, `phase_fast`, `contr_fast`, `angle_fast`, `carrier_offset`, ...) takes a numpy, cupy or MLX array and returns arrays of the same library (`carrier_offset` reads the tilt as the band's centroid or, given a frame at rest, as the rigid shift of the band's power from it), computed in float32 / complex64: on the CPU through `libphaseutils_cpu` and `scipy.fft`, on CUDA and Metal through the shared kernels of `PhaseUtils/kernels/shared_source/contrast.h` and the library's FFT. `centre` and `waist` fit on the host: `centre` returns ints (floats with `truncate=False`), `waist` floats.
 
 ### Live phase retrieval: `live.py`
 

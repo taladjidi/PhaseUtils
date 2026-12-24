@@ -5,31 +5,23 @@ of the same library (kernels.backend_of). The fast recoveries (im_osc_fast,
 im_osc_fast_t, phase_fast, contr_fast, angle_fast, carrier_offset) compute in
 float32 / complex64 on every backend through kernels/contrast.py:
 libphaseutils_cpu and scipy.fft on the CPU, shared_source/contrast.h and the
-array library's FFT on CUDA and Metal. im_osc, contr and phase find the
-fringe peak with scikit-image, and centre and waist fit with scipy: they run
-on the host and give their arrays back on the input's backend.
+array library's FFT on CUDA and Metal. centre and waist fit with scipy on the
+host: centre returns ints (floats with truncate=False), waist floats.
 """
 
 import functools
 from typing import Any
 
 import numpy as np
-from scipy import fft, optimize
-from scipy.ndimage import gaussian_filter
+from scipy import optimize
 
 from .kernels import Backend, backend_of, find_backend, kernels_of
 from .kernels import contrast as kernels
 
-# scipy.fft worker threads: -1 uses every CPU core (scipy.fft docs, `workers`)
-FFT_WORKERS = -1
 # The reference arm's amplitude below this fraction of its maximum is set to
 # 1, so that the frame is not divided by its dark edges (Superfluidity
 # super_git/scan_k_tur_setup.py compute_phase, the owner's convention).
 REFERENCE_FLOOR = 1e-2
-# im_osc's blob is a fringe if the smoothed spectrum it keeps peaks at this many
-# times the spectrum's median or more. Measured on synthetic frames, 512x512 to
-# 512x2048: at least 162 for a blob on the fringe, at most 7 for 3 in 4 others.
-SIGNAL_FLOOR = 20.0
 
 
 def gauss_fit(x, waist, mean) -> Any:
@@ -50,29 +42,6 @@ def gauss_fit(x, waist, mean) -> Any:
 def _array(A):
     """Return A if it is a numpy, cupy or MLX array, else A as a numpy array."""
     return A if find_backend(A) is not None else np.asarray(A)
-
-
-def _on_host(function):
-    """Run function on the host copy of its first argument; return its arrays
-    on that argument's backend."""
-
-    @functools.wraps(function)
-    def on_host(im, *args, **kwargs):
-        im = _array(im)
-        dev = kernels_of(backend_of(im))
-        return _to_backend(dev, function(dev.to_host(im), *args, **kwargs))
-
-    return on_host
-
-
-def _to_backend(dev, result):
-    """Return result's numpy arrays, in tuples too, as arrays of dev's backend."""
-    if isinstance(result, tuple):
-        return tuple(_to_backend(dev, item) for item in result)
-    elif isinstance(result, np.ndarray):
-        return dev.from_host(result)
-    else:
-        return result
 
 
 def angle_fast(x) -> Any:
@@ -276,211 +245,6 @@ def _continuous(im_fft, shape: tuple[int, int], radius: float):
     """The low-pass part |E_ref|^2 + |E|^2 of an image, from its rfft2 spectrum."""
     found = find_backend(im_fft)
     return kernels.irfft2(im_fft * _dc_disk(found, im_fft.shape[-2:], radius), shape)
-
-
-def _fringe_blob(
-    fft_filt: np.ndarray, mask_cont: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray]]:
-    """im_osc's fringe spot: the largest blob of the spectrum's log gradient.
-
-    Returns:
-        tuple: (mask of the bins to remove, (row, column) of the spot's
-            centroid, (y, x) pixels of its contour).
-    """
-    from skimage import filters, measure, morphology
-    from skimage.segmentation import clear_border, flood
-
-    dbl_gradient = np.log(
-        np.abs(np.gradient(fft_filt, axis=0)) + np.abs(np.gradient(fft_filt, axis=1))
-    )
-    m_value = np.nanmean(dbl_gradient[dbl_gradient != -np.inf])
-    dbl_gradient[mask_cont] = m_value
-    dbl_gradient_int = (2**16 * (dbl_gradient / np.nanmax(dbl_gradient))).astype(
-        np.uint16
-    )
-    mask = dbl_gradient_int > filters.threshold_otsu(dbl_gradient_int)
-    mask = morphology.remove_small_objects(mask, 1)
-    mask = morphology.remove_small_holes(mask, 1)
-    mask = clear_border(mask)
-    mask = morphology.remove_small_holes(mask, 1, connectivity=2)
-    labels = measure.label(mask)
-    props = measure.regionprops(labels)
-    if not props:
-        raise ValueError(
-            "no fringe spot in the spectrum: give the carrier to im_osc_fast instead"
-        )
-    spot = max(props, key=lambda prop: prop.area)
-    y, x = measure.find_contours(labels == spot.label, 0.5)[0].T.astype(int)
-    outline = np.zeros(fft_filt.shape)
-    outline[y, x] = 1
-    removed = flood(outline, (y[0] + 1, x[0] + 1), connectivity=1)
-    return removed, np.round(spot.centroid).astype(int), (y, x)
-
-
-def _band_disk(shape, center, radius):
-    """Open disk about a bin of an rfft2 spectrum, its rows periodic."""
-    rows = np.arange(shape[0])[:, None] - center[0]
-    rows = (rows + shape[0] // 2) % shape[0] - shape[0] // 2
-    return np.hypot(rows, np.arange(shape[1]) - center[1]) < radius
-
-
-@_on_host
-def im_osc(
-    im: np.ndarray,
-    cont: bool = False,
-    plot: bool = False,
-    return_mask: bool = False,
-    big: bool = False,
-) -> tuple:
-    """Separates the continuous and oscillating components of an image using
-    Fourier filtering.
-    Automatically detects the oscillating component in Fourier space: the
-    fringe peak must lie outside the disk of radius Ny // 4 around DC. The
-    carrier is the largest blob of the spectrum's log gradient. The blob is
-    noise when its filter removes its own centroid, or keeps nothing above
-    SIGNAL_FLOOR times the spectrum's median: the carrier is then the brightest
-    bin outside the disk, with a disk of radius min(Ny, Nx) // 4 about it, and
-    ``big`` is ignored.
-
-    For an interferogram ``I = |E_ref exp(-i k_c.r) + E|^2`` with k_c in the
-    upper half of the rfft2 spectrum, the oscillating component is
-    conj(E_ref) * E, with its global phase set to zero at the image centre
-    (Ny // 2, Nx // 2). Needs scikit-image (extra `contrast`), and matplotlib
-    (extra `plot`) for plot=True. Runs on the host: a cupy or MLX image
-    comes back as arrays of its backend.
-
-    :param np.ndarray im: Description of parameter `im`.
-    :param bool cont: Returns or not the continuons component
-    :param bool plot: Plots a visualization of the analysis result
-    :return np.ndarray: The oscillating component of the image, or both
-        components
-
-    Raises:
-        ValueError: If there is no fringe spot in the spectrum.
-    """
-    im = im.astype(np.float32)
-    im_fft = fft.rfft2(im, workers=FFT_WORKERS)
-    im_fft_orig = im_fft.copy()
-    im_fft_fringe = np.zeros(im.shape, dtype=np.complex64)
-    fft_filt = gaussian_filter(np.abs(im_fft), 1e-3 * im_fft.shape[0])
-    mask_cont = _dc_disk_mask(im_fft.shape, im.shape[0] // 4)
-    if cont:
-        im_cont = fft.irfft2(im_fft * mask_cont, s=im.shape, workers=FFT_WORKERS)
-    removed, center_osc, (y, x) = _fringe_blob(fft_filt, mask_cont)
-    kept_peak = np.max(fft_filt, initial=0, where=~(removed | mask_cont))
-    r_osc = None
-    if kept_peak < SIGNAL_FLOOR * np.median(fft_filt) or removed[tuple(center_osc)]:
-        # the blob is noise: the fringe peak is the brightest bin
-        brightest = np.argmax(np.where(mask_cont, 0, fft_filt))
-        center_osc = np.array(np.unravel_index(brightest, fft_filt.shape))
-        removed = mask_cont | ~_band_disk(im_fft.shape, center_osc, min(im.shape) // 4)
-    elif big:
-        r_osc = 1.9 * np.hypot(x[:, None] - x, y[:, None] - y).max()
-        removed = cache(
-            r_osc, out=False, center=(center_osc[1], center_osc[0]), nb_pix=im_fft.shape
-        )
-    im_fft[removed] = 0
-
-    # bring osc part to center to remove tilt
-    im_fft = np.roll(
-        im_fft,
-        (im_fft.shape[0] // 2 - center_osc[0], im_fft.shape[1] // 2 - center_osc[1]),
-        axis=(-2, -1),
-    )
-    left = im.shape[1] // 2 - im_fft.shape[1] // 2
-    im_fft_fringe[:, left : left + im_fft.shape[1]] = im_fft
-    im_fringe = fft.ifft2(np.fft.ifftshift(im_fft_fringe), workers=FFT_WORKERS)
-    im_fringe = exp_angle_fast_scalar(
-        im_fringe, im_fringe[im.shape[0] // 2, im.shape[1] // 2]
-    )
-    if plot:
-        _plot_im_osc(im, im_fft_orig, im_fft, im_fringe, removed, center_osc, r_osc)
-    if cont:
-        if return_mask:
-            return im_cont, im_fringe, removed, center_osc
-        return im_cont, im_fringe
-    if return_mask:
-        return im_fringe, removed, center_osc
-    return im_fringe
-
-
-def _plot_im_osc(
-    im: np.ndarray,
-    im_fft_orig: np.ndarray,
-    im_fft: np.ndarray,
-    im_fringe: np.ndarray,
-    removed: np.ndarray,
-    center_osc: np.ndarray,
-    r_osc: float | None,
-) -> None:
-    """Plots the steps of im_osc.
-
-    Args:
-        im (np.ndarray): The interferogram.
-        im_fft_orig (np.ndarray): Its rfft2 spectrum.
-        im_fft (np.ndarray): The filtered spectrum, fringe peak at the centre.
-        im_fringe (np.ndarray): The recovered field.
-        removed (np.ndarray): True on the bins the filter removes.
-        center_osc (np.ndarray): (row, column) of the fringe peak.
-        r_osc (float | None): Radius of the big filter, None when not used.
-    """
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(1, 4)
-    im0 = ax[0].imshow(im, cmap="gray")
-    ax[0].set_title("Real space")
-    fig.colorbar(im0, ax=ax[0])
-    im1 = ax[1].imshow(np.log10(np.abs(im_fft_orig) + 1e-15))
-    fig.colorbar(im1, ax=ax[1])
-    ax[1].contour(removed, [0.5], colors="r", linestyles="--")
-    if r_osc is not None:
-        circle_big = plt.Circle(
-            (center_osc[1], center_osc[0]), r_osc, color="r", fill=False
-        )
-        ax[1].add_patch(circle_big)
-    ax[1].set_title("Fourier space")
-    im2 = ax[2].imshow(np.log10(np.abs(im_fft) + 1e-15))
-    fig.colorbar(im2, ax=ax[2])
-    ax[2].set_title("Filtered Fourier signal")
-    im3 = ax[3].imshow(np.angle(im_fringe), cmap="twilight_shifted")
-    fig.colorbar(im3, ax=ax[3])
-    ax[3].set_title("Phase of filtered signal")
-    plt.show()
-
-
-@_on_host
-def contr(im: np.ndarray) -> np.ndarray:
-    """Computes the contrast of an interferogram
-
-    Args:
-        im (np.ndarray): The interferogram
-
-    Returns:
-        np.ndarray: The contrast map
-    """
-    im_cont, im_fringe = im_osc(im, cont=True)
-    analytic = np.abs(im_fringe)
-    cont = np.abs(im_cont)
-    return 2 * analytic / cont
-
-
-@_on_host
-def phase(im: np.ndarray, plot: bool = False, big: bool = False) -> np.ndarray:
-    """Returns the phase from an interfogram
-
-    Needs scikit-image (extra `contrast`).
-
-    Args:
-        im (np.ndarray): The interferogram
-        plot (bool) : whether to plot something
-
-    Returns:
-        np.ndarray: The unwrapped phase
-    """
-    from skimage.restoration import unwrap_phase
-
-    im_fringe = im_osc(im, cont=False, plot=plot, big=big)
-    return unwrap_phase(np.angle(im_fringe))
 
 
 def _real_spectrum(im, inverse=None):

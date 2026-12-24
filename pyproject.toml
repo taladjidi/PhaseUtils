@@ -30,7 +30,6 @@ dependencies = [
 
 [project.optional-dependencies]
 plot = ["matplotlib"]
-contrast = ["scikit-image"]
 slm = ["opencv-python", "screeninfo"]
 # Device kernels (PhaseUtils/kernels/cuda.py, metal.py), compiled at run time
 # through the array library: CUDA 13 wheels, which the box's driver runs.
@@ -42,7 +41,7 @@ Repository = "https://github.com/taladjidi/PhaseUtils"
 
 [dependency-groups]
 dev = ["pytest", "ruff", "ty"]
-examples = ["tqdm", "pillow", "matplotlib"]
+examples = ["tqdm", "pillow", "matplotlib", "scikit-image"]
 # The documentation: uv run --group docs sphinx-build -W -b html docs docs/_build/html
 docs = [
     "sphinx",

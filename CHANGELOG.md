@@ -22,10 +22,12 @@ Installing from source now needs a C++20 compiler and CMake.
 | the other `*_cp` functions | the same names without `_cp`, given cupy arrays |
 | `fast_interp` module | `SLM.inv_sinc` for the SLM's inverse sinc, else `scipy.interpolate` |
 | `plans=` of `im_osc_fast` and `im_osc_fast_t` | none, drop it |
-| `phase(masks=)` | none, drop it |
+| `contrast.im_osc` | `contrast.im_osc_fast(im, radius, center=(row, column))`: give the fringe peak's bin in the rfft2 spectrum, it is no longer searched, and a `radius` of at most min(column, Nx // 2 - column) |
+| `contrast.contr` | `contrast.contr_fast`, for a fringe peak at (Ny // 4, Nx // 4); for another, `cont, field = im_osc_fast(im, radius, cont=True, center=(row, column))`, then `2 * abs(field) / abs(cont)` |
+| `contrast.phase` | `skimage.restoration.unwrap_phase(contrast.phase_fast(im))`, for a fringe peak at (Ny // 4, Nx // 4); for another, unwrap `contrast.angle_fast(field)` of the `field` above |
 | `cp=` of `comp_incomp_spectrum`, `corr_reduce` and `corr_spectra` | none, pass cupy arrays |
 | `SLM.hyper_gaussian(value=)` | none, drop it |
-| `numba`, `pyfftw`, `networkx`, `numbalsoda`, `tqdm` dependencies | none; `matplotlib`, `scikit-image` and `screeninfo` are now optional extras |
+| `numba`, `pyfftw`, `networkx`, `numbalsoda`, `tqdm` dependencies | none; `matplotlib` and `screeninfo` are now optional extras; `scikit-image` is no longer a dependency: install it to unwrap a phase |
 
 ### Changed
 
@@ -44,13 +46,12 @@ Installing from source now needs a C++20 compiler and CMake.
 
 - `energy_spectrum`: the rings are rings of |k| on non-square fields.
 - `ck`: the fraction of same-sign neighbours; 1.0.1 returned 0.5 for any vortices of charge 1 and -1.
-- `im_osc`: carrier and tilt.
 - `centre`, `waist`.
 - `im_osc_fast_t`: default radius on wide frames.
+- `phase_fast(cont=True)`: the field's phase and the continuous part, at full resolution; 1.0.1 returned the continuous part's phase and the field, at half resolution.
 
 ### New errors
 
-- `im_osc` on a frame without a fringe spot.
 - `jrs` outside sqrt(5/8) <= |Mach| <= 1.
 - `detect_vortices` on a spacing that is not finite and > 0.
 - `kinetic_spectrum` on a real field, `drag_force` on a complex one.

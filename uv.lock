@@ -1753,10 +1753,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-contrast = [
-    { name = "scikit-image", version = "0.25.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "scikit-image", version = "0.26.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-]
 cuda = [
     { name = "cupy-cuda13x", marker = "sys_platform == 'linux'" },
 ]
@@ -1799,6 +1795,8 @@ examples = [
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "scikit-image", version = "0.25.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scikit-image", version = "0.26.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "tqdm" },
 ]
 
@@ -1809,11 +1807,10 @@ requires-dist = [
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'metal'" },
     { name = "numpy", specifier = ">=2" },
     { name = "opencv-python", marker = "extra == 'slm'" },
-    { name = "scikit-image", marker = "extra == 'contrast'" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "screeninfo", marker = "extra == 'slm'" },
 ]
-provides-extras = ["plot", "contrast", "slm", "cuda", "metal"]
+provides-extras = ["plot", "slm", "cuda", "metal"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1833,6 +1830,7 @@ docs = [
 examples = [
     { name = "matplotlib" },
     { name = "pillow" },
+    { name = "scikit-image" },
     { name = "tqdm" },
 ]
 

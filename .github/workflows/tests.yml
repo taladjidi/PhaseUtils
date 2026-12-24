@@ -19,7 +19,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2  # no floating major tag
         with:
           enable-cache: true
-      - run: uv sync --group dev --group examples --extra plot --extra contrast
+      - run: uv sync --group dev --group examples --extra plot
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync ty check
@@ -38,5 +38,5 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2  # no floating major tag
         with:
           enable-cache: true
-      - run: uv sync --group dev --extra plot --extra contrast
+      - run: uv sync --group dev --extra plot
       - run: uv run --no-sync pytest -q

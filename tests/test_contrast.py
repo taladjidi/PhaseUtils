@@ -2,8 +2,8 @@
 
 Synthetic off-axis interferogram I = |E_ref exp(-i k_c.r) + E|^2 with a plane
 reference E_ref = 1 and a carrier k_c of (Nx/4, Ny/4) periods across the image,
-so the fringe peak sits at (Ny/4, Nx/4) in the rfft2 spectrum, outside the
-Ny // 4 disk around DC. The signal is E = a exp(i phi) with
+so the fringe peak sits at (Ny/4, Nx/4) in the rfft2 spectrum. The signal is
+E = a exp(i phi) with
 a = A0 + DA cos(2 pi x / Nx) and phi = PHI_X sin(2 pi x / Nx) + PHI_Y cos(4 pi y / Ny).
 Closed forms:
 - fringe field conj(E_ref) E = a exp(i phi), with the global phase set to zero
@@ -36,8 +36,6 @@ PHI_Y = 0.5
 # max error of the fast recoveries (rad for phases, units of |E_ref|^2 for
 # fields and contrast): measured max 1.6e-6 (float32 FFT round-off, MLX)
 TOL_FAST = 1e-5
-# same for im_osc, contr and phase: measured max 5.5e-7
-TOL_IM_OSC = 1e-5
 # interferogram shapes (Ny, Nx): square and non-square, even sizes
 SHAPES_FAST = [(256, 256), (256, 384)]
 # sizes of 2 mod 4, whose band centre and decimated grid the gather fixed
@@ -63,35 +61,6 @@ CORRELATION_SCALE = 64 / np.pi**2
 TOL_RIGID_BINS = 1e-5
 # a camera pixel pitch (m), so that k is in rad/m
 PITCH = 3.45e-6
-# im_osc detects the fringe peak from the spectrum gradient; on this noise-free
-# signal it needs 512 px (at 256 px no spot passes the Otsu threshold); widths
-# of 2 mod 4 and an odd height pin the recentring of the fringe peak
-SHAPES_IM_OSC = [(512, 512), (512, 768), (512, 514), (513, 512)]
-# noisy Gaussian signal for im_osc: image (Ny, Nx), camera counts at the
-# interferogram's peak, and (1/e amplitude radius = Ny / divisor, least overlap
-# with the planted field)
-NOISY_SHAPE = (512, 512)
-NOISY_COUNTS = 10000.0
-NOISY_WAISTS = [(16, 0.98), (32, 0.94)]
-# a wide frame, and a carrier (row, column bins) outside the disk of Ny // 4 bins
-# but at 0.19 cycles/px (measured overlap of the first Gaussian above: 0.988)
-WIDE_SHAPE = (512, 1024)
-LOW_CARRIER = (12, 192)
-# speckles on wide frames: image (Ny, Nx), cutoff (cycles/px), reference over the
-# speckle's rms amplitude, carrier (row, column bins). The fringe is at 0.35, 0.20
-# and 0.19 cycles/px; outside the disk of Ny // 4 bins, the spectrum of |E|^2
-# outshines the first and the last. Measured overlaps 0.99968, 0.99999, 0.99983.
-SPECKLE_CASES = [
-    ((512, 1024), 0.1, 0.3, (128, 256)),
-    ((512, 1024), 0.04, 1.0, (51, 174)),
-    ((512, 2048), 0.05, 0.2, (51, 327)),
-]
-SPECKLE_OVERLAP = 0.999
-# a stray fringe in the camera's gain, brighter than the shot noise and far from the
-# carrier: column bin, depth, cutoff of the speckle under it (measured 0.99999)
-STRAY_COLUMN = 254
-STRAY_DEPTH = 0.1
-STRAY_CUTOFF = 0.04
 # Gaussian beam I = exp(-2 ((x - X0)^2 + (y - Y0)^2) / W0^2) (px)
 GAUSS_SHAPE = (256, 256)
 X0 = 120.3
@@ -393,38 +362,6 @@ def test_reference_amplitude(backend):
     assert amplitude.dtype == np.float32
 
 
-@pytest.mark.parametrize("shape", SHAPES_IM_OSC)
-def test_im_osc_field_and_cont(backend, shape):
-    pytest.importorskip("skimage")
-    amplitude, phi = _signal(*shape)
-    out = contrast.im_osc(on_backend(backend, _interferogram(*shape)), cont=True)
-    assert all(_is_on(A, backend) for A in out)
-    im_cont, field = map(host, out)
-    assert field.shape == shape
-    assert _phase_error(np.angle(field), _centred_phase(phi)) < TOL_IM_OSC
-    np.testing.assert_allclose(np.abs(field), amplitude, atol=TOL_IM_OSC)
-    np.testing.assert_allclose(im_cont, 1 + amplitude**2, atol=TOL_IM_OSC)
-
-
-@pytest.mark.parametrize("shape", SHAPES_IM_OSC)
-def test_contr(backend, shape):
-    pytest.importorskip("skimage")
-    amplitude, _ = _signal(*shape)
-    np.testing.assert_allclose(
-        host(contrast.contr(on_backend(backend, _interferogram(*shape)))),
-        2 * amplitude / (1 + amplitude**2),
-        atol=TOL_IM_OSC,
-    )
-
-
-@pytest.mark.parametrize("shape", SHAPES_IM_OSC)
-def test_phase(backend, shape):
-    pytest.importorskip("skimage")
-    _, phi = _signal(*shape)
-    phase = host(contrast.phase(on_backend(backend, _interferogram(*shape))))
-    assert _phase_error(phase, _centred_phase(phi)) < TOL_IM_OSC
-
-
 def _gaussian_beam(
     shape: tuple[int, int] = GAUSS_SHAPE, centre: tuple[float, float] = (X0, Y0)
 ) -> np.ndarray:
@@ -451,87 +388,6 @@ def test_centre_and_waist_off_centre(backend):
     centre = contrast.centre(im, truncate=False)
     np.testing.assert_allclose(centre, OFF_CENTRE, rtol=0, atol=TOL_OFF_FIT)
     np.testing.assert_allclose(contrast.waist(im), W0, rtol=0, atol=TOL_OFF_FIT)
-
-
-def _gaussian_signal(shape: tuple[int, int], waist: float) -> np.ndarray:
-    """A flat-phase Gaussian signal A0 exp(-r^2 / waist^2) centred on the frame."""
-    ny, nx = shape
-    y, x = np.mgrid[:ny, :nx].astype(np.float64)
-    return A0 * np.exp(-((x - nx / 2) ** 2 + (y - ny / 2) ** 2) / waist**2)
-
-
-def _speckle(shape: tuple[int, int], cutoff: float) -> np.ndarray:
-    """A complex speckle of unit rms, white below cutoff cycles/px."""
-    rng = np.random.default_rng(SEED)
-    spectrum = rng.normal(size=shape) + 1j * rng.normal(size=shape)
-    frequency = np.hypot(np.fft.fftfreq(shape[0])[:, None], np.fft.fftfreq(shape[1]))
-    field = np.fft.ifft2(spectrum * (frequency < cutoff))
-    return field / np.sqrt(np.mean(np.abs(field) ** 2))
-
-
-def _noisy_interferogram(
-    field: np.ndarray,
-    reference: float,
-    carrier: tuple[int, int],
-    gain: np.ndarray | float = 1.0,
-) -> np.ndarray:
-    """|reference + E exp(i k_c.r)|^2 times the camera's gain, with shot noise,
-    peak NOISY_COUNTS; the carrier k_c in (row, column) bins."""
-    ny, nx = field.shape
-    y, x = np.mgrid[:ny, :nx].astype(np.float64)
-    tilt = 2 * np.pi * (carrier[1] * x / nx + carrier[0] * y / ny)
-    intensity = gain * np.abs(reference + field * np.exp(1j * tilt)) ** 2
-    mean = NOISY_COUNTS * intensity / intensity.max()
-    return np.random.default_rng(SEED).poisson(mean).astype(np.uint16)
-
-
-@pytest.mark.parametrize("divisor, least", NOISY_WAISTS)
-def test_im_osc_noisy_gaussian(divisor, least):
-    pytest.importorskip("skimage")
-    ny, nx = NOISY_SHAPE
-    planted = _gaussian_signal(NOISY_SHAPE, ny / divisor)
-    im = _noisy_interferogram(planted, 1.0, (ny // 4, nx // 4))
-    assert _overlap(contrast.im_osc(im), planted) >= least
-
-
-def test_im_osc_low_carrier_on_a_wide_frame():
-    pytest.importorskip("skimage")
-    divisor, least = NOISY_WAISTS[0]
-    planted = _gaussian_signal(WIDE_SHAPE, WIDE_SHAPE[0] / divisor)
-    im = _noisy_interferogram(planted, 1.0, LOW_CARRIER)
-    assert _overlap(contrast.im_osc(im), planted) >= least
-
-
-@pytest.mark.parametrize("shape, cutoff, reference, carrier", SPECKLE_CASES)
-def test_im_osc_speckle_on_a_wide_frame(shape, cutoff, reference, carrier):
-    pytest.importorskip("skimage")
-    planted = _speckle(shape, cutoff)
-    im = _noisy_interferogram(planted, reference, carrier)
-    assert _overlap(contrast.im_osc(im), planted) >= SPECKLE_OVERLAP
-
-
-def test_im_osc_ignores_a_stray_fringe():
-    pytest.importorskip("skimage")
-    ny, nx = NOISY_SHAPE
-    planted = _speckle(NOISY_SHAPE, STRAY_CUTOFF)
-    gain = 1 + STRAY_DEPTH * np.cos(2 * np.pi * STRAY_COLUMN * np.arange(nx) / nx)
-    im = _noisy_interferogram(planted, 1.0, (ny // 4, nx // 4), gain)
-    assert _overlap(contrast.im_osc(im), planted) >= SPECKLE_OVERLAP
-
-
-def test_im_osc_no_fringe():
-    pytest.importorskip("skimage")
-    with pytest.raises(ValueError, match="no fringe spot"):
-        contrast.im_osc(np.ones(NOISY_SHAPE, dtype=np.float32))
-
-
-@pytest.mark.parametrize("shape", SHAPES_IM_OSC)
-def test_im_osc_big(shape):
-    pytest.importorskip("skimage")
-    amplitude, phi = _signal(*shape)
-    field = contrast.im_osc(_interferogram(*shape), big=True)
-    assert _phase_error(np.angle(field), _centred_phase(phi)) < TOL_IM_OSC
-    np.testing.assert_allclose(np.abs(field), amplitude, atol=TOL_IM_OSC)
 
 
 def test_default_band():
