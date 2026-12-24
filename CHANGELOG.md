@@ -23,6 +23,7 @@ Installing from source now needs a C++20 compiler and CMake.
 | `fast_interp` module | `SLM.inv_sinc` for the SLM's inverse sinc, else `scipy.interpolate` |
 | `plans=` of `im_osc_fast` and `im_osc_fast_t` | none, drop it |
 | `phase(masks=)` | none, drop it |
+| `cp=` of `comp_incomp_spectrum`, `corr_reduce` and `corr_spectra` | none, pass cupy arrays |
 | `SLM.hyper_gaussian(value=)` | none, drop it |
 | `numba`, `pyfftw`, `networkx`, `numbalsoda`, `tqdm` dependencies | none; `matplotlib`, `scikit-image` and `screeninfo` are now optional extras |
 
@@ -32,10 +33,17 @@ Installing from source now needs a C++20 compiler and CMake.
 - `energy_spectrum` is divided by the pixel count.
 - `energy` is the sum of |u|^2 over the pixels; 1.0.1 summed |rfft2(u)|^2 over the half spectrum, unnormalised.
 - The amplitude of `im_osc_fast_t` is 1/4 of before.
+- `kinetic_spectrum` takes the complex field instead of its phase: the velocity is weighted by the amplitude.
+- `auto_correlate` and `cross_correlate` return (2 ny - 1, 2 nx - 1) lags, zero lag at (ny - 1, nx - 1), real for real fields; 1.0.1 returned complex (2 N, 2 N), zero lag at (N, N), on an N x N field. They are no longer divided by the size of the padded frame (2 N), and take the pixel size `d` (default 1), whose square multiplies them.
+- `kinetic_spectrum` and `comp_incomp_spectrum` follow that scale: about 2 N d^2 times 1.0.1 on an N x N field, before the change of weight of `kinetic_spectrum`.
+- `corr_reduce` and `corr_spectra` return one value per `r`, normalised at `r[0]`; 1.0.1 returned one per `k` and needed as many `r`.
+- `drag_force` returns an array (..., 2) instead of the tuple (fx, fy) for one plane.
+- `error_diffusion_dithering` returns a new array; 1.0.1 dithered its input in place. Its first argument is `image` instead of `ni`.
 
 ### Changed results
 
 - `energy_spectrum`: the rings are rings of |k| on non-square fields.
+- `ck`: the fraction of same-sign neighbours; 1.0.1 returned 0.5 for any vortices of charge 1 and -1.
 - `im_osc`: carrier and tilt.
 - `centre`, `waist`.
 - `im_osc_fast_t`: default radius on wide frames.
@@ -45,4 +53,6 @@ Installing from source now needs a C++20 compiler and CMake.
 - `im_osc` on a frame without a fringe spot.
 - `jrs` outside sqrt(5/8) <= |Mach| <= 1.
 - `detect_vortices` on a spacing that is not finite and > 0.
+- `kinetic_spectrum` on a real field, `drag_force` on a complex one.
+- `ck` unless 1 <= `k` < the number of vortices.
 - `SLMscreen` on an ambiguous or unknown monitor name.
