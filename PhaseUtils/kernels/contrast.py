@@ -28,6 +28,7 @@ rotation. Nothing here imports a device library.
 
 import ctypes
 import functools
+import math
 from types import ModuleType
 from typing import NamedTuple
 
@@ -95,11 +96,27 @@ def band(image: tuple, carrier: tuple, radius: float, decimated: bool) -> Band:
 
     Returns:
         Band: The band.
+
+    Raises:
+        ValueError: If a column of the disk, cut to the field's grid, is
+            outside 0 to Nx // 2: the kernels take columns modulo
+            Nx // 2 + 1, so it would wrap and could pick up DC. A radius up
+            to min(column, Nx // 2 - column) + 1 always fits.
     """
     ny, nx = int(image[0]), int(image[1])
+    row, col = int(carrier[0]), int(carrier[1])
     out = (ny // 2, nx // 2) if decimated else (ny, nx)
     limit = int(np.ceil(radius * radius))
-    return Band((ny, nx), (int(carrier[0]), int(carrier[1])), limit, out)
+    # the furthest column of the open disk, and of it on the field's grid
+    reach = math.isqrt(max(limit - 1, 0))
+    below, above = min(reach, out[1] // 2), min(reach, (out[1] - 1) // 2)
+    if below > col or above > nx // 2 - col:
+        raise ValueError(
+            f"the filter disk of radius {radius} about {(row, col)} crosses the edge "
+            f"of the rfft2 spectrum, columns 0 to {nx // 2}: its radius must be at "
+            f"most {min(col, nx // 2 - col) + 1}"
+        )
+    return Band((ny, nx), (row, col), limit, out)
 
 
 def checked_grid(where: Band) -> Band:

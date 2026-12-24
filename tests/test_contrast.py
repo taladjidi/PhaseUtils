@@ -78,6 +78,14 @@ TOL_OFF_FIT = 1e-3
 TONE_SIZE = 256
 TONE_RADIUS = 32
 TONE_CONT = 13
+# a fringe peak off the default carrier of a PEAK_SIZE square frame: its row,
+# its column on either side of the half spectrum's middle, and the largest
+# filter radius that fits, min(column, PEAK_SIZE // 2 - column) + 1 bins (the
+# disk is open)
+PEAK_SIZE = 512
+PEAK_ROW = 100
+PEAK_COLUMNS = (76, 180)
+PEAK_RADIUS = 77
 # Scan 08301817 (Superfluidity): fluid_dn.npy, fluid_dn_ref.npy and their
 # fields field_fluid.npy, field_fluid_ref.npy (100 frames), the reference
 # arm's ref_arm_fluid.npy; read-only, memory-mapped.
@@ -207,6 +215,43 @@ def test_im_osc_fast_t_rejects_odd_sizes(backend, shape):
     im = on_backend(backend, _interferogram(*shape))
     with pytest.raises(ValueError, match="even rows and columns"):
         contrast.im_osc_fast_t(im, center=(shape[0] // 4, shape[1] // 4))
+
+
+def _fringes(row: int, col: int) -> np.ndarray:
+    """1 + cos(2 pi (row y + col x) / PEAK_SIZE) in float32: a field of 1/2."""
+    y, x = np.mgrid[:PEAK_SIZE, :PEAK_SIZE]
+    return (1 + np.cos(2 * np.pi * (row * y + col * x) / PEAK_SIZE)).astype(np.float32)
+
+
+@pytest.mark.parametrize("col", PEAK_COLUMNS)
+def test_im_osc_fast_at_the_largest_radius(backend, col):
+    im = on_backend(backend, _fringes(PEAK_ROW, col))
+    field = host(contrast.im_osc_fast(im, radius=PEAK_RADIUS, center=(PEAK_ROW, col)))
+    np.testing.assert_allclose(field, 0.5, atol=TOL_FAST)
+
+
+@pytest.mark.parametrize("col", PEAK_COLUMNS)
+@pytest.mark.parametrize(
+    "recover", [contrast.im_osc_fast, contrast.im_osc_fast_t, contrast.carrier_offset]
+)
+def test_disk_across_the_half_spectrum_edge_raises(recover, col):
+    # the bins past the edge would be read from the other side, DC among them
+    im = _fringes(PEAK_ROW, col)
+    recover(im, radius=PEAK_RADIUS, center=(PEAK_ROW, col))
+    for radius in (PEAK_RADIUS + 1, 0):  # 0: the default, PEAK_SIZE // 4 = 128
+        with pytest.raises(ValueError, match=f"at most {PEAK_RADIUS}"):
+            recover(im, radius=radius, center=(PEAK_ROW, col))
+
+
+def test_im_osc_fast_t_takes_a_disk_wider_than_its_grid(backend):
+    # the decimated band ends Nx // 4 columns from the default carrier, so a
+    # wider disk is cut there and does not cross the edge
+    shape = SHAPES_FAST[0]
+    amplitude, phi = _signal(*shape)
+    im = on_backend(backend, _interferogram(*shape))
+    field = host(contrast.im_osc_fast_t(im, radius=shape[1] // 4 + 16))
+    assert _phase_error(np.angle(field), _centred_phase(phi[::2, ::2])) < TOL_FAST
+    np.testing.assert_allclose(np.abs(field), amplitude[::2, ::2], atol=TOL_FAST)
 
 
 @pytest.mark.parametrize("shape", SHAPES_FAST)

@@ -22,7 +22,7 @@ Installing from source now needs a C++20 compiler and CMake.
 | the other `*_cp` functions | the same names without `_cp`, given cupy arrays |
 | `fast_interp` module | `SLM.inv_sinc` for the SLM's inverse sinc, else `scipy.interpolate` |
 | `plans=` of `im_osc_fast` and `im_osc_fast_t` | none, drop it |
-| `contrast.im_osc` | `contrast.im_osc_fast(im, radius, center=(row, column))`: give the fringe peak's bin in the rfft2 spectrum, it is no longer searched, and a `radius` of at most min(column, Nx // 2 - column) |
+| `contrast.im_osc` | `contrast.im_osc_fast(im, radius, center=(row, column))`: give the fringe peak's bin in the rfft2 spectrum, it is no longer searched, and a `radius` of at most min(column, Nx // 2 - column) + 1 |
 | `contrast.contr` | `contrast.contr_fast`, for a fringe peak at (Ny // 4, Nx // 4); for another, `cont, field = im_osc_fast(im, radius, cont=True, center=(row, column))`, then `2 * abs(field) / abs(cont)` |
 | `contrast.phase` | `skimage.restoration.unwrap_phase(contrast.phase_fast(im))`, for a fringe peak at (Ny // 4, Nx // 4); for another, unwrap `contrast.angle_fast(field)` of the `field` above |
 | `cp=` of `comp_incomp_spectrum`, `corr_reduce` and `corr_spectra` | none, pass cupy arrays |
@@ -57,3 +57,4 @@ Installing from source now needs a C++20 compiler and CMake.
 - `kinetic_spectrum` on a real field, `drag_force` on a complex one.
 - `ck` unless 1 <= `k` < the number of vortices.
 - `SLMscreen` on an ambiguous or unknown monitor name.
+- `im_osc_fast` and `phase_fast` with a filter radius over min(column, Nx // 2 - column) + 1 of the fringe peak (the default radius included), and `im_osc_fast_t` when its disk, cut to the output's band, crosses the same edge: the disk wrapped around the half spectrum, which could pick up DC.

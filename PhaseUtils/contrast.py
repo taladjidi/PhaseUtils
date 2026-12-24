@@ -282,6 +282,11 @@ def im_osc_fast(
         Any: Recovered field, complex64, shape (..., Ny, Nx), or
             (im_cont, field) if cont, where im_cont is the real low-pass part
             ``|E_ref|^2 + |E|^2`` of the interferogram; arrays of im's backend.
+
+    Raises:
+        ValueError: If radius (or its default) is over
+            min(column, Nx // 2 - column) + 1 of the fringe peak: the open disk
+            would cross the edge of the rfft2 spectrum.
     """
     image = tuple(im.shape[-2:])
     if radius == 0:
@@ -344,7 +349,9 @@ def im_osc_fast_t(
     Raises:
         ValueError: If Ny or Nx is odd: the (Ny // 2, Nx // 2) inverse DFT
             then samples pixels i Ny / (Ny // 2), not 2 i (im_osc_fast takes
-            any size).
+            any size). If the filter disk, cut to the output's band
+            (Nx // 4 columns about the peak), crosses the edge of the rfft2
+            spectrum; a radius that im_osc_fast takes always fits.
     """
     image = tuple(im.shape[-2:])
     where = kernels.checked_grid(_decimated_band(image, radius, center))
@@ -396,7 +403,8 @@ def carrier_offset(
             is all zero.
 
     Raises:
-        ValueError: If rest is not (Ny, Nx).
+        ValueError: If rest is not (Ny, Nx), or the filter disk crosses the
+            edge of the rfft2 spectrum, as im_osc_fast_t.
     """
     image = tuple(im.shape[-2:])
     where = _decimated_band(image, radius, center)
@@ -465,6 +473,9 @@ def phase_fast(im, radius: int = 0, cont: bool = False) -> Any:
     Returns:
         Any: Recovered phase (float32, shape (Ny, Nx)), or (phase, im_cont)
             if cont; arrays of im's backend.
+
+    Raises:
+        ValueError: If radius is over Nx // 4 + 1, as im_osc_fast.
     """
     if cont:
         im_cont, im_ifft = im_osc_fast(im, radius=radius, cont=True)

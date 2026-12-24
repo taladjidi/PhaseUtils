@@ -189,7 +189,8 @@ class Live:
 
         Raises:
             ValueError: If the ring's rows or columns are odd
-                (kernels.checked_grid), or reference or rest is not a frame.
+                (kernels.checked_grid), the band crosses the edge of the rfft2
+                spectrum (kernels.band), or reference or rest is not a frame.
         """
         self.ring = ring
         self.backend = backend
