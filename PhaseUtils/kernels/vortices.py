@@ -459,7 +459,7 @@ def detect(
         floor (float): The box's least mean intensity, over the plane's mean.
         half_rows (int): Half the mask box's rows.
         half_cols (int): Half the mask box's columns.
-        periodic (bool): Whether the plane wraps (plaquette_vortices).
+        periodic (bool): Whether the plane wraps.
         capacity (int): Rows of the list of a first launch.
         spacing (tuple): (dx, dy), the step between columns and between rows.
         origin (tuple): (x, y) of the point (row 0, column 0).

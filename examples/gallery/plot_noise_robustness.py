@@ -68,7 +68,7 @@ from PhaseUtils.contrast import im_osc_fast_t
 PHOTONS = (1e4, 3e3, 1e3, 300, 100, 30, 10, 3, 1)
 SEED = 0
 # Fourier filter radii of im_osc_fast_t as fractions of its default (0 asks
-# for the default, min(Ny, Nx // 2 + 1) // 2 bins).
+# for the default, min(Ny, Nx) // 4 bins).
 RADIUS_FRACTIONS = (1.0, 0.5)
 # Tolerances, measured on the CPU backend: the noise-free overlap of the
 # field with its reconstruction was 0.99997; 318 vortices were found, with a
