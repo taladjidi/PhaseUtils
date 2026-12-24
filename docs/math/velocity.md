@@ -54,7 +54,7 @@ kinetic energy is $\tfrac m2\int|\mathbf u|^2\,d^2r$ (their Eq. (25)).
 $\mathbf u = \mathbf u^i + \mathbf u^c$ with $\nabla\cdot\mathbf u^i = 0$ and
 $\nabla\times\mathbf u^c = 0$ (Sec. II D). In Fourier space the compressible
 part is the projection of $\hat{\mathbf u}$ on $\mathbf k$
-({src}`velocity.cpp L121-L145 <native/cpu/velocity.cpp#L121-L145>`):
+({src}`velocity.cpp L119-L143 <native/cpu/velocity.cpp#L119-L143>`):
 
 $$
 \hat{\mathbf u}^c(\mathbf k) = \frac{\mathbf k\,(\mathbf k\cdot\hat{\mathbf u}(\mathbf k))}{|\mathbf k|^2},
@@ -64,7 +64,7 @@ $$
 
 with $\hat{\mathbf u}$ the `rfft2` of each component and $\mathbf k$ numpy's
 `fftfreq` of each axis
-({src}`frequency <native/cpu/velocity.cpp#L114-L119>`; the scale of $\mathbf k$
+({src}`frequency <native/cpu/velocity.cpp#L112-L117>`; the scale of $\mathbf k$
 cancels). The uniform flow, $\mathbf k = 0$, is both divergence- and curl-free:
 it goes to $\mathbf u^i$. The projection treats the plane as periodic, the
 finite differences above do not: a field whose phase does not wrap round the

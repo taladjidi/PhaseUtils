@@ -35,19 +35,19 @@ $$
 
 This is what the code computes with $m = 1$: $C$ is the mean of the two
 components' auto-correlations
-({src}`velocity.py L495-L505 <PhaseUtils/velocity.py#L495-L505>`), each the
+({src}`velocity.py L497-L507 <PhaseUtils/velocity.py#L497-L507>`), each the
 zero-padded sum $\delta^2\sum_{\mathbf x} u_j(\mathbf x)\,u_j(\mathbf x+\mathbf r)$
-({src}`velocity.py L422-L463 <PhaseUtils/velocity.py#L422-L463>`), and
+({src}`velocity.py L424-L465 <PhaseUtils/velocity.py#L424-L465>`), and
 {func}`~PhaseUtils.velocity.bessel_reduce` sums
 $\frac{k}{2\pi}\,\delta^2\sum_{\mathbf r}\operatorname{Re}C(\mathbf r)\,J_0(k|\mathbf r|)$
 over the lags in float64
-({src}`velocity.py L466-L492 <PhaseUtils/velocity.py#L466-L492>`,
-{src}`velocity.cpp L261-L277 <native/cpu/velocity.cpp#L261-L277>`), the four
+({src}`velocity.py L468-L494 <PhaseUtils/velocity.py#L468-L494>`,
+{src}`velocity.cpp L259-L275 <native/cpu/velocity.cpp#L259-L275>`), the four
 lags $(\pm a, \pm b)$, which share $|\mathbf r|$, folded first
-({src}`velocity.cpp L231-L251 <native/cpu/velocity.cpp#L231-L251>`).
+({src}`velocity.cpp L229-L249 <native/cpu/velocity.cpp#L229-L249>`).
 {func}`~PhaseUtils.velocity.kinetic_spectrum` takes $\mathbf u$,
 {func}`~PhaseUtils.velocity.comp_incomp_spectrum` its two parts
-({src}`velocity.py L508-L553 <PhaseUtils/velocity.py#L508-L553>`).
+({src}`velocity.py L510-L555 <PhaseUtils/velocity.py#L510-L555>`).
 
 ## Two checks
 

@@ -36,8 +36,8 @@ store.
 
 The band is the open disk of radius $R$ bins about the carrier, moved to
 frequency 0 and scaled
-({src}`contrast.cpp L82-L103 <native/cpu/contrast.cpp#L82-L103>`,
-{src}`L190-L191 <native/cpu/contrast.cpp#L190-L191>`;
+({src}`contrast.cpp L76-L97 <native/cpu/contrast.cpp#L76-L97>`,
+{src}`L184-L185 <native/cpu/contrast.cpp#L184-L185>`;
 the limit {src}`kernels/contrast.py L109 <PhaseUtils/kernels/contrast.py#L109>`):
 
 $$
@@ -47,7 +47,7 @@ s = \frac{M_y M_x}{N_y N_x},
 $$
 
 where $(u, v)$ runs over the signed frequencies of the $M_y \times M_x$ output
-grid ({src}`frequency <native/cpu/contrast.cpp#L34-L38>`, numpy's `fftfreq`
+grid ({src}`frequency <native/cpu/contrast.cpp#L28-L32>`, numpy's `fftfreq`
 times $M$). The field is its inverse DFT, whose $1/(M_y M_x)$ the scale $s$
 undoes:
 
@@ -78,7 +78,7 @@ centre value $f(M_y/2, M_x/2)$ is real and $\ge 0$
 
 {func}`~PhaseUtils.contrast.carrier_offset` returns the centroid of $|D|$
 about the carrier, in rad per unit of the pixel pitch $p$
-({src}`contrast.cpp L113-L133 <native/cpu/contrast.cpp#L113-L133>`,
+({src}`contrast.cpp L107-L125 <native/cpu/contrast.cpp#L107-L125>`,
 {src}`kernels/contrast.py L636-L652 <PhaseUtils/kernels/contrast.py#L636-L652>`):
 
 $$
