@@ -290,7 +290,7 @@ def im_osc_fast(
     """
     image = tuple(im.shape[-2:])
     if radius == 0:
-        radius = min(image) // 4
+        radius = default_band(image)[1]
     if center is None:
         center = (image[0] // 4, image[1] // 4)
     im_fft = _real_spectrum(im)

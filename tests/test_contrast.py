@@ -86,6 +86,11 @@ PEAK_SIZE = 512
 PEAK_ROW = 100
 PEAK_COLUMNS = (76, 180)
 PEAK_RADIUS = 77
+# a disk of radius 1 px in a small mask: the mask's (rows, columns), the disk's
+# centre (column, row), and its pixels (row, column), the edge's four included
+MASK_SHAPE = (5, 7)
+MASK_CENTRE = (3, 2)
+MASK_DISK = [(1, 3), (2, 2), (2, 3), (2, 4), (3, 3)]
 # Scan 08301817 (Superfluidity): fluid_dn.npy, fluid_dn_ref.npy and their
 # fields field_fluid.npy, field_fluid_ref.npy (100 frames), the reference
 # arm's ref_arm_fluid.npy; read-only, memory-mapped.
@@ -438,6 +443,14 @@ def test_centre_and_waist_off_centre(backend):
 def test_default_band():
     # (1080 // 4, (1920 // 2 + 1) // 2), min(1080, 1920) // 4
     assert contrast.default_band((1080, 1920)) == ((270, 480), 270)
+
+
+@pytest.mark.parametrize("out", [True, False])
+def test_cache_masks_either_side_of_the_disk(out):
+    expected = np.full(MASK_SHAPE, not out)
+    expected[tuple(zip(*MASK_DISK))] = out
+    found = contrast.cache(1, center=MASK_CENTRE, out=out, nb_pix=MASK_SHAPE)
+    np.testing.assert_array_equal(found, expected)
 
 
 def _tone(row: int, col: int) -> np.ndarray:

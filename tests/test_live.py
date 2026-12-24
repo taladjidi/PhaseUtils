@@ -174,6 +174,18 @@ def test_live_rejects_odd_frames(backend):
         _live(backend, _ring_buffer((SHAPE[0] + 1, SHAPE[1])))
 
 
+def test_live_rejects_a_disk_across_the_half_spectrum_edge(backend):
+    # a carrier one column from DC: the open disk reaches at most radius 2
+    with pytest.raises(ValueError, match="at most 2"):
+        Live(
+            Ring.of(_ring_buffer()),
+            Backend(BACKEND_OF[backend]),
+            center=(SHAPE[0] // 4, 1),
+            radius=SHAPE[0] // 4,
+            pitch=PITCH,
+        )
+
+
 def test_live_divides_by_the_reference(backend):
     buffer = _ring_buffer()
     rows, cols = SHAPE
