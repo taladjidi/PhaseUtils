@@ -39,11 +39,11 @@ DEVICE_TOLERANCE = 2e-6
 SPECTRUM_GRID = (64, 65)  # pixels, (rows, columns)
 SPECTRUM_MODE = 5  # periods of the cosine across the columns
 PARSEVAL_GRIDS = (SPECTRUM_GRID, (64, 64))  # pixels, without and with a Nyquist column
-RING_GRID = (64, 128)  # pixels, (rows, columns), non-square
-RING = 5  # |k| = RING * 2 pi / (min(RING_GRID) pixels) of the plane waves
+RING_GRIDS = ((64, 128), (128, 64))  # pixels, (rows, columns), wide and tall
+RING = 5  # |k| = RING * 2 pi / (min(grid) pixels) of the plane waves
 NODE = (3, 4)  # pixel (row, column) of the signed-zero node
 NODE_GRID = (8, 9)  # pixels
-SIGNED_ZEROS = (complex(-0.0, 0.0), complex(0.0, -0.0))
+SIGNED_ZEROS = (complex(-0.0, 0.0), complex(0.0, -0.0), complex(-0.0, -0.0))
 
 DRAG_STACK = 3  # planes of the stacked drag force test
 
@@ -214,14 +214,15 @@ def test_energy_spectrum_of_a_cosine(backend):
     assert np.allclose(spectrum, expected, rtol=0, atol=tolerance)
 
 
+@pytest.mark.parametrize("grid", RING_GRIDS)
 @pytest.mark.parametrize("axis", (0, 1))  # the wave along y, then along x
-def test_energy_spectrum_rings_are_physical(backend, axis):
-    periods = RING * RING_GRID[axis] // min(RING_GRID)  # the same |k| on both axes
-    phase = 2 * np.pi * periods * np.indices(RING_GRID)[axis] / RING_GRID[axis]
-    u = np.zeros((2, *RING_GRID))
+def test_energy_spectrum_rings_are_physical(backend, grid, axis):
+    periods = RING * grid[axis] // min(grid)  # the same |k| on both axes
+    phase = 2 * np.pi * periods * np.indices(grid)[axis] / grid[axis]
+    u = np.zeros((2, *grid))
     u[0] = np.cos(phase)
     spectrum = host(velocity.energy_spectrum(on(u, backend), on(u, backend))[0])
-    pixels = RING_GRID[0] * RING_GRID[1]
+    pixels = grid[0] * grid[1]
     expected = np.zeros_like(spectrum)
     expected[RING] = pixels / 2
     tolerance = SUM_TOLERANCE[backend] * pixels

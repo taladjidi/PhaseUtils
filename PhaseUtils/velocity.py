@@ -292,7 +292,9 @@ def energy_spectrum(ucomp, uinc) -> tuple:
     Returns:
         (Ucc, Uii): The compressible / incompressible energies as a function
         of the wavevector k: ring n holds the modes whose ``|k|`` rounds to
-        n * 2 pi / (min(ny, nx) * spacing).
+        n * 2 pi / (min(ny, nx) * spacing). On MLX |k| is rounded in float32:
+        a mode half-way between two rings of a non-square grid may fall in the
+        other one (30 modes of the half spectrum at 1080 x 1920).
     """
     return _radial_power(ucomp), _radial_power(uinc)
 
